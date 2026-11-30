@@ -103,6 +103,29 @@ OpenCost computes costs under two distinct bases, surfaced on every metric and A
 
 Use `allocation` for chargeback/showback and bill reconciliation. Use `usage` for pure workload efficiency analysis.
 
+### What the `usage` basis needs
+
+`usage` starts from the same cost as `allocation`, without idle or shared-infrastructure shares, and scales each resource by how much of it was actually used:
+
+| Resource | Scaled by | Source metric |
+|----------|-----------|---------------|
+| GPU | GPU graphics-engine active fraction (0 to 1) | `DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}` from dcgm-exporter |
+| CPU | usage / request | cAdvisor |
+| RAM | usage / request | cAdvisor |
+
+Network, persistent volumes, load balancers and external costs are not scaled. A model with zero tokens in the window always has `usage` of 0.
+
+**The GPU metric must reach the Prometheus that OpenCost queries.** The series must carry `namespace`, `pod` and `container` labels for the workload using the GPU (dcgm-exporter in Kubernetes mode adds them; `DCGM_EXPORTER_KUBERNETES=true`), and the profiling counter `DCGM_FI_PROF_GR_ENGINE_ACTIVE` must be enabled in the exporter's counters file. If it is missing, OpenCost does not report an error: the GPU term is left unscaled, so `usage` equals the full GPU reservation cost whenever the model processed any tokens. On GPU-dominated models `usage` and `allocation` then differ by only a percent or less, and an idle engine receiving keepalive requests looks fully used. Check with:
+
+```bash
+# Per-pod GPU utilisation as OpenCost sees it (null = metric missing)
+curl -sG "http://localhost:9003/allocation/compute" --data-urlencode 'window=1h' \
+  --data-urlencode 'aggregate=pod' --data-urlencode 'filter=namespace:"<model-namespace>"' \
+  | jq -r '.data[0][] | select(.gpuAllocation != null) | [.properties.pod, .gpuAllocation.gpuUsageAverage] | @tsv'
+```
+
+Utilisation is averaged over the query window, so on a busy engine `usage` stays close to `allocation`; the two separate mainly where an engine is idle for part of the window. `GR_ENGINE_ACTIVE` counts any kernel running, so it reads near 1.0 for a continuously batched vLLM engine under load even when the GPU is not saturated.
+
 ## Prometheus Metrics
 
 When `INFERENCE_COST_ENABLED=true`, OpenCost registers and emits inference gauge metrics every collection interval. All metrics carry `model_name`, `model_version`, `namespace`, `cost_basis`, and `workload_type` labels.
@@ -561,8 +584,12 @@ One of the following:
 
 ### Costs look too high
 
-- Check utilization: `costBasis=allocation` includes idle time. A GPU reserved for an hour but processing very few tokens will show a high $/M token rate. 
+- Check utilization: `costBasis=allocation` includes idle time. A GPU reserved for an hour but processing very few tokens will show a high $/M token rate.
 - Check whether shared infra pods (EPP, gateway) are correctly labelled with `INFERENCE_SHARED_INFRA_LABEL`. Without this label their costs appear as unattributed allocation overhead.
+
+### `costBasis=usage` is almost identical to `costBasis=allocation`
+
+See [What the `usage` basis needs](#what-the-usage-basis-needs). The usual cause is that `DCGM_FI_PROF_GR_ENGINE_ACTIVE` is not in the Prometheus OpenCost queries, so GPU cost is not scaled by utilisation. Query `DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}` in that Prometheus: no result means the exporter is not scraped (or the series have no `container` label), and `gpuUsageAverage` in the allocation response will be `null`. On OpenShift the NVIDIA GPU Operator's ServiceMonitor sends the metric to the platform Prometheus only, so a separate Prometheus needs its own scrape job.
 
 ## Support
 

@@ -43,6 +43,7 @@ export OPENCOST_IMAGE=${REGISTRY}/opencost-inference:inference-v2
 |---|---|
 | OpenShift 4.14 or later, with rights to create namespaces and cluster-scoped read objects | `oc whoami`, `oc auth can-i create namespace` |
 | GPU worker nodes with the NVIDIA GPU Operator installed and healthy | `oc get nodes -l nvidia.com/gpu.present=true`, `oc get clusterpolicy` shows `ready` |
+| dcgm-exporter (GPU Operator) exporting `DCGM_FI_PROF_GR_ENGINE_ACTIVE` with pod labels (`DCGM_EXPORTER_KUBERNETES=true`). Needed for the `usage` cost basis; see Step 2.8.1 | `oc -n nvidia-gpu-operator get ds nvidia-dcgm-exporter`, `oc -n nvidia-gpu-operator get cm console-plugin-nvidia-gpu -o yaml \| grep PROF_GR_ENGINE_ACTIVE` |
 | Node Feature Discovery operator installed | `oc get nodefeaturediscovery -A` |
 | `oc` CLI matching the cluster version | `oc version` |
 | `helm` 3.14 or later | `helm version` |
@@ -1111,7 +1112,7 @@ oc create rolebinding prometheus-read-${LITELLM_NS} -n ${LITELLM_NS} \
   --serviceaccount=${OC_NS}:prometheus-lab-server
 ```
 
-Upgrade the release in place, reusing the same release name:
+Upgrade the release in place, reusing the same release name. Do not pass `--reuse-values` on a later upgrade from a values file that sets a field to `null` (the SCC block does): Helm merges the `null` into the stored values and the chart's hardcoded `65534` IDs return, so the kube-state-metrics pod is rejected (`restricted-v2 ... 65534 is not an allowed group`) and the release hangs in `pending-upgrade`. Step 2.8.1 upgrades from the values file alone for this reason.
 
 ```bash
 helm upgrade prometheus-lab prometheus-community/prometheus \
@@ -1133,6 +1134,72 @@ curl -s "${PROM}/api/v1/query" --data-urlencode 'query=up{job="litellm"}' | jq -
 ```
 
 Expect two lines, one per LiteLLM pod, each ending in `1`. The `litellm_*` token counters appear after the first request through the gateway (Step 2.9).
+
+## 2.8.1 Add the DCGM scrape job (GPU utilisation for the `usage` cost basis)
+
+OpenCost's `costBasis=usage` scales each GPU's cost by `DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}` (the fraction of time the GPU's graphics engine was active). If that metric is absent from the Prometheus OpenCost queries, `gpuUsageAverage` is `null`, the scaling is skipped, and `usage` equals the full GPU reservation cost whenever the engine processed any tokens. The `usage` and `allocation` totals then look nearly identical, and a keepalive-only engine appears fully used. The scale-down to zero for engines with no tokens still applies, so the symptom is a cliff, not a gradual gap.
+
+The NVIDIA GPU Operator already runs dcgm-exporter on every GPU node (cluster-wide, in `nvidia-gpu-operator`) and its ServiceMonitor feeds the platform Prometheus. The lab Prometheus does not scrape it, so add a job. Append this to `extraScrapeConfigs` in `../inference-attribution-lab/prometheus-values-phase2.yaml`, after the `litellm` job and at the same indentation (2 spaces, inside the `|` block):
+
+```yaml
+  # GPU utilisation from the cluster-wide NVIDIA GPU Operator dcgm-exporter.
+  - job_name: dcgm-exporter
+    # REQUIRED. In Kubernetes mode each series already carries the namespace, pod and
+    # container of the workload using the GPU. honor_labels keeps them. Do NOT relabel
+    # namespace or pod from __meta_kubernetes_*: that would replace them with the
+    # exporter pod's own values and the join to the engine would fail.
+    honor_labels: true
+    scrape_interval: 30s
+    metrics_path: /metrics
+    scheme: http
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names: [nvidia-gpu-operator]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name]
+        regex: nvidia-dcgm-exporter
+        action: keep
+      - source_labels: [__meta_kubernetes_endpoint_port_name]
+        regex: gpu-metrics
+        action: keep
+    # The exporter emits every GPU on every node. Keep only the one metric OpenCost reads,
+    # and only for the lab namespaces, to protect the 20Gi volume.
+    metric_relabel_configs:
+      - source_labels: [__name__, namespace]
+        regex: DCGM_FI_PROF_GR_ENGINE_ACTIVE;(llm-a-4cost2|llm-b-4cost2)
+        action: keep
+```
+
+Why a dedicated job and not the chart's `kubernetes-service-endpoints` job: the Service carries `prometheus.io/scrape: "true"`, and the existing `opencost` install picks it up that way, but Step 1.6.1 turns that unfiltered job off because it filled the volume. The job above keeps 9 series (one per GPU used by the engine pods), out of about 1,000 samples per scrape cycle across all nodes.
+
+Do not use `role: pod` with a label match on `app=nvidia-dcgm-exporter`. The exporter pods run extra init containers that match the label but expose no metrics port, so half the targets show as down.
+
+Upgrade from the values file alone, with no `--reuse-values`. The values file repeats every setting (Step 2.8), and `--reuse-values` re-merges the `null` SCC fields from the stored release, so the chart's hardcoded `65534` IDs return and kube-state-metrics is rejected by the SCC, leaving the release in `pending-upgrade`:
+
+```bash
+helm upgrade prometheus-lab prometheus-community/prometheus \
+  -n ${OC_NS} --version 29.47.2 \
+  -f ../inference-attribution-lab/prometheus-values-phase2.yaml \
+  --set alertmanager.enabled=false \
+  --set kube-state-metrics.enabled=true \
+  --set prometheus-pushgateway.enabled=false
+oc rollout status deployment/prometheus-lab-server -n ${OC_NS} --timeout=5m
+```
+
+If the upgrade stops with `conflict with "kubectl-edit" ... .data.prometheus.yml`, someone edited the `prometheus-lab-server` ConfigMap by hand. Save it first (`oc get cm prometheus-lab-server -n ${OC_NS} -o yaml > prometheus-lab-server.cm.backup.yaml`), compare it with the rendered ConfigMap (`helm template ... | grep -n job_name`), and add `--force-conflicts` only if the values file is meant to replace the manual edit.
+
+If a failed upgrade leaves the release in `pending-upgrade` (`helm history prometheus-lab -n ${OC_NS}`), delete the stuck revision Secret (`oc delete secret sh.helm.release.v1.prometheus-lab.v<N> -n ${OC_NS}`, where `<N>` is the revision listed as `pending-upgrade`) and upgrade again.
+
+Check the job (expect `up` of 1 for every GPU node's exporter, and series for the engine pods only):
+
+```bash
+curl -s "${PROM}/api/v1/query" --data-urlencode 'query=count(up{job="dcgm-exporter"}==1)' | jq -r '.data.result[0].value[1]'
+curl -s "${PROM}/api/v1/query" --data-urlencode 'query=DCGM_FI_PROF_GR_ENGINE_ACTIVE{container!=""}' \
+  | jq -r '.data.result[] | [.metric.namespace,.metric.pod,.metric.container,.metric.gpu,.value[1]] | @tsv'
+```
+
+Expect one line per GPU of each engine pod, with `container` set (for example `vllm-server`) and a value between 0 and 1. A busy engine reads about 0.85 to 1.0 and an idle one reads close to 0. A cordoned node can show a down exporter target (`context deadline exceeded`); that does not matter unless an engine pod runs on that node. The `usage` cost basis only reflects utilisation for windows after this job started scraping.
 
 ## 2.9 Phase 2 sanity test
 
@@ -1402,7 +1469,7 @@ Look for no `exec format error` (architecture) and the attribution health check 
 
 ## 3.5 Phase 3 sanity test
 
-The Phase 3 test proves five things: the pod runs, OpenCost answers its API, OpenCost reaches Prometheus, the attribution configuration loaded, and the existing `opencost` install is untouched. Run these after the rollout completes.
+The Phase 3 test proves six things: the pod runs, OpenCost answers its API, OpenCost reaches Prometheus, the attribution configuration loaded, the existing `opencost` install is untouched, and GPU utilisation reaches OpenCost (needed for the `usage` cost basis). Run these after the rollout completes.
 
 **Test 1: pods are running and ready**
 
@@ -1449,7 +1516,21 @@ oc get deploy opencost -n opencost -o jsonpath='{.spec.template.spec.containers[
 
 Pass: the `opencost` and `prometheus-opencost` releases are still listed, and the image is still `ghcr.io/opencost/opencost:test-763d284`.
 
-**Phase 3 is complete when Tests 1 to 5 pass.** Keep the port-forwards running for Phase 4, or restart them as needed.
+**Test 6: OpenCost sees GPU utilisation for the engine pods**
+
+Run this while an engine pod is running (Phase 1). It needs the DCGM job from Step 2.8.1.
+
+```bash
+curl -sG "${API}/allocation/compute" \
+  --data-urlencode 'window=1h' --data-urlencode 'aggregate=pod' \
+  --data-urlencode 'filter=namespace:"llm-a-4cost2","llm-b-4cost2"' \
+  --data-urlencode 'includeIdle=false' \
+  | jq -r '.data[0][] | select(.gpuAllocation != null) | [.properties.pod, .gpuAllocation.gpuUsageAverage] | @tsv'
+```
+
+Pass: each engine pod line ends in a number between 0 and 1. `null` means `DCGM_FI_PROF_GR_ENGINE_ACTIVE` did not reach Prometheus with the pod's `namespace`, `pod` and `container` labels. The `usage` cost basis then silently equals the full GPU reservation cost (gated only on the engine having processed tokens), so a gap between `allocation` and `usage` would not reflect utilisation.
+
+**Phase 3 is complete when Tests 1 to 6 pass.** Keep the port-forwards running for Phase 4, or restart them as needed.
 
 ---
 
