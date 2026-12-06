@@ -47,7 +47,7 @@ OpenCost reads `PROMETHEUS_SERVER_ENDPOINT` for both the core metrics and the [v
 | `INFERENCE_ATTRIBUTION_COVERAGE_THRESHOLD` | `0.9` | Ratio below which token and identity coverage warnings are logged. |
 | `INFERENCE_ATTRIBUTION_OVERATTRIBUTION_TOLERANCE` | `0.1` | Tolerance above 1.0 at which over-attribution warnings are logged. |
 | `INFERENCE_ATTRIBUTION_REFERENCE_ENGINE` | none | Engine name (`vllm` or `sglang`) authoritative for coverage reference in mixed-engine deployments. |
-| `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED` | `false` | Allows `aggregate`/`filter` on `user_id` in API when caller is admin (`ADMIN_TOKEN`). |
+| `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED` | `false` | Allows `aggregate`/`filter` on `user_id` in API when caller is admin (`ADMIN_TOKEN`). **Caution:** also publishes per-user cost series (with `user_id` labels) on the unauthenticated `/metrics` endpoint — see the note below. |
 
 ### Kubernetes Deployment Example
 
@@ -241,6 +241,8 @@ When `INFERENCE_ATTRIBUTION_ENABLED=true`, OpenCost registers and emits dimensio
 
 **Labels:** `model_name`, `namespace`, `cost_basis`, `tenant_id`, `workload_id`, `user_id`
 
+`user_id` is empty unless `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED=true` — see the privacy note below.
+
 ```promql
 # Hourly cost by tenant
 sum by (tenant_id) (llm_dimension_hourly_cost{cost_basis="allocation"})
@@ -325,13 +327,15 @@ Returns a single aggregated `InferenceCostSet` covering the full requested windo
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `window` | Yes | Time window: RFC3339 `start,end` or named range (e.g. `7d`, `24h`, `2025-01-01T00:00:00Z,2025-01-02T00:00:00Z`) |
-| `costBasis` | No | `allocation` (default) or `usage` |
+| `costBasis` | No | `allocation` (default) or `usage`. `usage` reflects active compute and excludes idle and shared infra costs; persistent costs without an activity signal (PV storage, reserved GPUs without utilisation metrics) are included and, in token-less windows, land in the `__unmetered__` row. |
 | `aggregate` | No | Comma-separated dimensions: `model_name`, `model_version`, `namespace`, `cluster`, `pod`, `controller`, `controller_kind`, `container`, `workload_type`, `tenant_id`, `workload_id`, `user_id` |
 | `accumulate` | No | Step size within the window: `hour`, `day`, `week`, `month` (results are then accumulated into one total) |
 | `filter` | No | `prop:value` pairs joined with `+` for AND logic, e.g. `namespace:default+model_name:llama3+tenant_id:acme` |
 | `includeApproximate` | No | `true` or `false` (default: `true`). When `false`, rows marked `approximate` (e.g. proportional multi-namespace split or scaled over-attribution) are excluded. |
 
-> **Note on `user_id` authorization:** Aggregating or filtering by `user_id` requires `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED=true` and an `Authorization: Bearer <ADMIN_TOKEN>` header matching `ADMIN_TOKEN`. Unauthenticated requests will receive `403 Forbidden` if requesting `user_id` explicitly, or have `user_id` merged across users to preserve privacy.
+> **Note on `user_id` authorization:** Aggregating or filtering by `user_id` requires `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED=true` and an `Authorization: Bearer <ADMIN_TOKEN>` header matching `ADMIN_TOKEN`. Requests for `user_id` without admin authentication receive `403 Forbidden`; with the flag disabled they receive `400 Bad Request` (the deployment does not provide user breakdowns). Requests that do not reference `user_id` never require admin authentication and have `user_id` merged across users to preserve privacy.
+>
+> **Privacy note — the flag is not API-only.** `INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED=true` also switches on per-user series in the `llm_dimension_hourly_cost` gauge on `/metrics` (`user_id` label populated), and `/metrics` is **not** protected by `ADMIN_TOKEN`. Anyone who can scrape the exporter sees per-user costs and the user IDs themselves, and each distinct user adds a Prometheus series. Before enabling the flag, secure access to the metrics endpoint (network policy, scrape-token auth in Prometheus, or a dedicated scrape path), or leave it disabled — with the flag off, per-user rows are collapsed across users on `/metrics` (totals preserved, identities hidden), matching what non-admin API callers see.
 
 **Example:**
 

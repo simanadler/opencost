@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -119,10 +120,15 @@ func TestQueryInferenceProcessingTime_MetricSelection(t *testing.T) {
 	}
 }
 
-// TestQueryInferenceProcessingTime_GroupsByModelAndNamespace asserts both
-// processing-time queries aggregate by the labels the collector keys on. Dropping
-// either label would silently collapse or discard per-model series.
-func TestQueryInferenceProcessingTime_GroupsByModelAndNamespace(t *testing.T) {
+// TestQueryInferenceProcessingTime_DeltaPerSeries asserts both processing-time
+// queries take their samples per series with no PromQL aggregation, so a
+// counter reset or replica churn on one series cannot corrupt the others'
+// deltas. The (model_name, namespace) grouping the collector keys on happens
+// in code and is covered by the queryCounterDelta data tests below. The
+// query shapes are the dimension path's: a bare raw-sample window selector
+// for the in-window samples and a last_over_time baseline query pinned to the
+// window start.
+func TestQueryInferenceProcessingTime_DeltaPerSeries(t *testing.T) {
 	start := time.Now().Add(-time.Hour)
 	end := time.Now()
 
@@ -140,9 +146,29 @@ func TestQueryInferenceProcessingTime_GroupsByModelAndNamespace(t *testing.T) {
 		t.Fatalf("expected 4 boundary queries across both metrics, got %d", len(queries))
 	}
 
+	for _, metric := range []string{"vllm:request_prefill_time_seconds_sum", "vllm:request_decode_time_seconds_sum"} {
+		var ends, starts int
+		for _, q := range queries {
+			if !strings.Contains(q, metric+"[") {
+				continue
+			}
+			if strings.HasPrefix(q, "last_over_time(") {
+				starts++
+			} else {
+				ends++
+			}
+		}
+		if ends != 1 || starts != 1 {
+			t.Errorf("metric %s: expected 1 raw window and 1 start baseline query, got %d and %d: %v", metric, ends, starts, queries)
+		}
+	}
+
 	for i, q := range queries {
-		if !strings.Contains(q, "sum by (model_name, namespace)") {
-			t.Errorf("query %d is not grouped by (model_name, namespace): %s", i, q)
+		if strings.Contains(q, "sum by") {
+			t.Errorf("query %d aggregates in PromQL; the delta must be taken per series: %s", i, q)
+		}
+		if strings.Contains(q, "increase(") || strings.Contains(q, "rate(") {
+			t.Errorf("query %d extrapolates with increase/rate: %s", i, q)
 		}
 	}
 }
@@ -203,7 +229,7 @@ func TestQueryInferenceDimensionTokens_PromQLGeneration(t *testing.T) {
 				continue
 			}
 			switch {
-			case strings.Contains(q, "[2m] @"):
+			case strings.HasPrefix(q, "last_over_time("):
 				starts++
 			default:
 				ends++
@@ -218,7 +244,7 @@ func TestQueryInferenceDimensionTokens_PromQLGeneration(t *testing.T) {
 		if strings.Contains(q, "increase(") || strings.Contains(q, "rate(") {
 			t.Errorf("query must not extrapolate with increase/rate: %s", q)
 		}
-		isStart := strings.HasPrefix(q, "last_over_time(") && strings.Contains(q, "[2m] @")
+		isStart := strings.HasPrefix(q, "last_over_time(")
 		isWindow := !strings.Contains(q, "(") && strings.Contains(q, "s] @")
 		if !isStart && !isWindow {
 			t.Errorf("query is neither an exact start sample nor a raw window selector: %s", q)
@@ -230,8 +256,11 @@ func TestQueryInferenceDimensionTokens_PromQLGeneration(t *testing.T) {
 	}
 }
 
-// seriesPromClient answers queries from fixed samples, keyed by whether the
-// query is the raw window selector or the start-of-window last_over_time one.
+// seriesPromClient answers queries from fixed samples, keyed by query shape:
+// the start-of-window baseline query is a last_over_time(...) call, while the
+// end-of-window query is a bare range selector (metric[Ns] @ t). Routing on
+// shape rather than a literal lookback keeps working now that the lookback is
+// sized to the window.
 type seriesPromClient struct {
 	end   string // JSON "result" array for window queries (instant "value" or matrix "values")
 	start string // JSON "result" array for start-of-window queries
@@ -244,7 +273,7 @@ func (c *seriesPromClient) URL(ep string, args map[string]string) *url.URL {
 func (c *seriesPromClient) Do(_ context.Context, req *http.Request) (*http.Response, []byte, error) {
 	q := req.URL.Query().Get("query")
 	result := c.end
-	if strings.Contains(q, "[2m] @") {
+	if strings.HasPrefix(q, "last_over_time(") {
 		result = c.start
 	}
 	body := []byte(`{"status":"success","data":{"resultType":"vector","result":` + result + `}}`)
@@ -475,5 +504,341 @@ func TestQueryInferenceDimensionTokens_EstimatedCountsInTotals(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no dimension result returned")
+	}
+}
+
+// boundaryPromClient answers per-series last_over_time queries from fixed
+// JSON sample arrays, routing on the query's @ timestamp: queries pinned
+// before cutoff get the start samples, queries pinned at or after it get the
+// end samples. Both engine-path boundary queries are last_over_time calls,
+// so unlike seriesPromClient this fake cannot route on query shape.
+type boundaryPromClient struct {
+	cutoff time.Time
+	end    string
+	start  string
+}
+
+func (c *boundaryPromClient) URL(ep string, args map[string]string) *url.URL {
+	return &url.URL{Scheme: "http", Host: "localhost:9090", Path: ep}
+}
+
+func (c *boundaryPromClient) Do(_ context.Context, req *http.Request) (*http.Response, []byte, error) {
+	q := req.URL.Query().Get("query")
+	result := c.end
+	if i := strings.Index(q, "@ "); i >= 0 {
+		if ts, err := strconv.ParseInt(strings.TrimRight(q[i+2:], ")"), 10, 64); err == nil && ts < c.cutoff.Unix() {
+			result = c.start
+		}
+	}
+	body := []byte(`{"status":"success","data":{"resultType":"vector","result":` + result + `}}`)
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, body, nil
+}
+
+// promptTokensWith runs a prompt-token query over a 60s window against a
+// boundaryPromClient and returns the deltas keyed by model:namespace.
+func promptTokensWith(t *testing.T, client *boundaryPromClient) map[string]float64 {
+	t.Helper()
+	cfg := &OpenCostPrometheusConfig{ClusterLabel: "cluster_id"}
+	querier := newPrometheusMetricsQuerier(cfg, client, NewContextFactory(client, cfg))
+
+	res, err := querier.QueryInferencePromptTokens(time.Now().Add(-60*time.Second), time.Now()).Await()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	out := map[string]float64{}
+	for _, r := range res {
+		for k, v := range r.Values {
+			out[k] += v
+		}
+	}
+	return out
+}
+
+// engineSeries builds a per-pod series sample for the engine counter queries.
+func engineSeries(pod, v string) string {
+	return `{"metric":{"model_name":"gemma","namespace":"llm-prod","pod":"` + pod + `"},"value":[1,"` + v + `"]}`
+}
+
+// The baseline lookback must scale with the window so that scrape intervals
+// up to the window duration find their baseline. Regression test: the start
+// query's lookback was hardcoded to 2m, so a 5m scrape interval missed the
+// baseline and attributed the counter's entire lifetime value to the window.
+func TestQueryCounterDelta_BaselineLookbackScalesWithWindow(t *testing.T) {
+	querier, client := newRecordingQuerier()
+
+	// Whole-second endpoints so the pinned span is exactly 600s.
+	start := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	end := time.Now().Truncate(time.Second)
+	if _, err := querier.QueryInferencePromptTokens(start, end).Await(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	queries := client.recorded()
+	if len(queries) != 2 {
+		t.Fatalf("expected 2 boundary queries, got %d: %v", len(queries), queries)
+	}
+	for i, q := range queries {
+		if !strings.Contains(q, "[600s] @") {
+			t.Errorf("boundary query %d lookback want 600s (window-sized), got: %s", i, q)
+		}
+		if strings.Contains(q, "[120s] @") || strings.Contains(q, "[2m] @") {
+			t.Errorf("boundary query %d still uses a hardcoded 2m lookback: %s", i, q)
+		}
+	}
+}
+
+// Deltas are taken per series and then summed per model/namespace.
+func TestQueryCounterDelta_PerSeriesDeltaThenSummed(t *testing.T) {
+	client := &boundaryPromClient{
+		cutoff: time.Now().Add(-30 * time.Second),
+		end:    `[` + engineSeries("a", "1000") + `,` + engineSeries("b", "500") + `]`,
+		start:  `[` + engineSeries("a", "200") + `,` + engineSeries("b", "500") + `]`,
+	}
+	got := promptTokensWith(t, client)
+	if got["gemma:llm-prod"] != 800 {
+		t.Errorf("expected per-series deltas summed to 800, got %v", got)
+	}
+}
+
+// A replica that died before the window (present only in the start baseline)
+// must not corrupt the surviving replica's delta. The old grouped
+// sum-then-subtract computed 500 - (10000+300) < 0, fell back to the whole
+// end value 500, and overcounted by 300.
+func TestQueryCounterDelta_ReplicaChurnDoesNotCorruptDelta(t *testing.T) {
+	client := &boundaryPromClient{
+		cutoff: time.Now().Add(-30 * time.Second),
+		end:    `[` + engineSeries("b", "500") + `]`, // pod a died before the window
+		start:  `[` + engineSeries("a", "10000") + `,` + engineSeries("b", "300") + `]`,
+	}
+	got := promptTokensWith(t, client)
+	if got["gemma:llm-prod"] != 200 {
+		t.Errorf("expected only the surviving replica's delta 200, got %v", got)
+	}
+}
+
+// A reset on one series must not cancel another series' growth. The old
+// grouped subtraction computed (100+1000) - (900+200) = 0, losing both.
+func TestQueryCounterDelta_CounterResetPerSeries(t *testing.T) {
+	client := &boundaryPromClient{
+		cutoff: time.Now().Add(-30 * time.Second),
+		end:    `[` + engineSeries("a", "100") + `,` + engineSeries("b", "1000") + `]`, // a reset, b grew
+		start:  `[` + engineSeries("a", "900") + `,` + engineSeries("b", "200") + `]`,
+	}
+	got := promptTokensWith(t, client)
+	if got["gemma:llm-prod"] != 900 { // a: 100 post-reset activity, b: +800
+		t.Errorf("expected per-series reset handling to sum to 900, got %v", got)
+	}
+}
+
+// Dimension-path counterpart of the lookback regression: the start baseline
+// query must size its lookback to the window, not the hardcoded 2m.
+func TestQueryInferenceDimensionTokens_StartLookbackScalesWithWindow(t *testing.T) {
+	t.Setenv("INFERENCE_ATTRIBUTION_ENABLED", "true")
+	t.Setenv("INFERENCE_ATTRIBUTION_CONFIG_PATH", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_INPUT_TOKENS_SERIES", "custom_input_tokens_total")
+	t.Setenv("INFERENCE_ATTRIBUTION_OUTPUT_TOKENS_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_INPUT_TOKENS_ESTIMATED_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_OUTPUT_TOKENS_ESTIMATED_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_TENANT_LABEL", "team")
+	t.Setenv("INFERENCE_ATTRIBUTION_MODEL_LABEL", "model_id")
+	t.Setenv("INFERENCE_ATTRIBUTION_NAMESPACE_LABEL", "k8s_namespace")
+
+	querier, client := newRecordingQuerier()
+
+	// Whole-second endpoints so the pinned span is exactly 600s.
+	start := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	end := time.Now().Truncate(time.Second)
+	if _, err := querier.QueryInferenceDimensionTokens(start, end).Await(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	queries := client.recorded()
+	if len(queries) != 2 {
+		t.Fatalf("expected 2 queries (end + start), got %d: %v", len(queries), queries)
+	}
+	var starts int
+	for _, q := range queries {
+		if strings.Contains(q, "[2m] @") {
+			t.Errorf("start lookback is still the hardcoded 2m: %s", q)
+		}
+		if strings.HasPrefix(q, "last_over_time(") {
+			starts++
+			if !strings.Contains(q, "[600s] @") {
+				t.Errorf("start lookback want 600s (window-sized), got: %s", q)
+			}
+		}
+	}
+	if starts != 1 {
+		t.Errorf("expected 1 start query, got %d", starts)
+	}
+}
+
+// A reset between boundary samples must not be lost on the engine path
+// either: 100 -> 180 -> 0 -> 300 is 80 + 0 + 300 = 380 new tokens, not the
+// boundary subtraction 300 - 100 = 200. The engine path now reuses the same
+// raw-sample walk as the dimension path.
+func TestQueryCounterDelta_MidWindowCounterReset(t *testing.T) {
+	end := `{"metric":{"model_name":"gemma","namespace":"llm-prod","pod":"a:4000"},"values":[[1,"180"],[2,"0"],[3,"300"]]}`
+	start := `[` + engineSeries("a:4000", "100") + `]`
+	client := &boundaryPromClient{
+		cutoff: time.Now().Add(-30 * time.Second),
+		end:    `[` + end + `]`,
+		start:  start,
+	}
+	got := promptTokensWith(t, client)
+	if got["gemma:llm-prod"] != 380 {
+		t.Errorf("expected reset-aware engine delta 380, got %v", got)
+	}
+}
+
+// A producer configured with only estimated-token series (env-var path) is
+// valid: the estimated series are queried and count in the attribution
+// totals. The env fallback used to require an exact-token series and
+// discarded the producer, leaving all of its traffic unmetered.
+func TestQueryInferenceDimensionTokens_EstimatedOnlyProducer(t *testing.T) {
+	t.Setenv("INFERENCE_ATTRIBUTION_ENABLED", "true")
+	t.Setenv("INFERENCE_ATTRIBUTION_CONFIG_PATH", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_INPUT_TOKENS_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_OUTPUT_TOKENS_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_INPUT_TOKENS_ESTIMATED_SERIES", "est_in_total")
+	t.Setenv("INFERENCE_ATTRIBUTION_OUTPUT_TOKENS_ESTIMATED_SERIES", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_TENANT_LABEL", "team_alias")
+	t.Setenv("INFERENCE_ATTRIBUTION_WORKLOAD_LABEL", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_USER_LABEL", "")
+	t.Setenv("INFERENCE_ATTRIBUTION_MODEL_LABEL", "model")
+	t.Setenv("INFERENCE_ATTRIBUTION_NAMESPACE_LABEL", "deployment_namespace")
+
+	client := &seriesPromClient{
+		end:   `[{"metric":{"team_alias":"acme","model":"gemma"},"value":[1,"40"]}]`,
+		start: `[]`,
+	}
+	cfg := &OpenCostPrometheusConfig{ClusterLabel: "cluster_id"}
+	querier := newPrometheusMetricsQuerier(cfg, client, NewContextFactory(client, cfg))
+
+	res, err := querier.QueryInferenceDimensionTokens(time.Now().Add(-60*time.Second), time.Now()).Await()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var found bool
+	for _, r := range res {
+		for _, v := range r.Values {
+			found = true
+			if v.PromptTokens != 40 || v.EstimatedPromptTokens != 40 {
+				t.Errorf("estimated-only producer must be attributed (totals and subtotals), got %+v", v)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("estimated-only producer was dropped: no dimension result returned")
+	}
+}
+
+// chunkedPromClient answers the baseline query from a fixed result and each
+// raw-sample chunk query from a map keyed by the chunk's end timestamp, so
+// tests can exercise the chunked accumulation in queryDimensionSeriesDeltas.
+type chunkedPromClient struct {
+	baseline string           // result for the last_over_time baseline query
+	chunks   map[int64]string // chunk-end unix seconds -> result
+	queries  int
+}
+
+func (c *chunkedPromClient) URL(ep string, args map[string]string) *url.URL {
+	return &url.URL{Scheme: "http", Host: "localhost:9090", Path: ep}
+}
+
+func (c *chunkedPromClient) Do(_ context.Context, req *http.Request) (*http.Response, []byte, error) {
+	q := req.URL.Query().Get("query")
+	c.queries++
+	result := "[]"
+	if strings.HasPrefix(q, "last_over_time(") {
+		result = c.baseline
+	} else if i := strings.Index(q, "@ "); i >= 0 {
+		if ts, err := strconv.ParseInt(strings.TrimRight(q[i+2:], ")"), 10, 64); err == nil {
+			if r, ok := c.chunks[ts]; ok {
+				result = r
+			}
+		}
+	}
+	body := []byte(`{"status":"success","data":{"resultType":"vector","result":` + result + `}}`)
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, body, nil
+}
+
+// Long windows are walked in bounded chunks: the increase accumulates across
+// chunks with each series' last sample carried as the next chunk's baseline,
+// preserving reset-awareness (a reset inside the first chunk is not lost)
+// without downloading the whole window in one query.
+func TestQueryCounterDelta_ChunkedRawSamples(t *testing.T) {
+	orig := maxRawSampleChunkSeconds
+	maxRawSampleChunkSeconds = 3600
+	defer func() { maxRawSampleChunkSeconds = orig }()
+
+	// A 3-hour window at 1-hour chunks: one baseline query plus three chunk
+	// queries. Baseline 100; chunk 1 holds 180 then a reset to 0; chunks 2
+	// and 3 hold 300 and 450. Total increase: 80 + 0 + 300 + 150 = 530.
+	start := time.Now().Add(-3 * time.Hour).Truncate(time.Second)
+	end := start.Add(3 * time.Hour)
+
+	matrix := func(values string) string {
+		return `{"metric":{"model_name":"gemma","namespace":"llm-prod","pod":"a:4000"},"values":[` + values + `]}`
+	}
+	client := &chunkedPromClient{
+		baseline: `[` + engineSeries("a:4000", "100") + `]`,
+		chunks: map[int64]string{
+			start.Add(1 * time.Hour).Unix(): `[` + matrix(`[1,"180"],[2,"0"]`) + `]`,
+			start.Add(2 * time.Hour).Unix(): `[` + matrix(`[1,"300"]`) + `]`,
+			start.Add(3 * time.Hour).Unix(): `[` + matrix(`[1,"450"]`) + `]`,
+		},
+	}
+
+	cfg := &OpenCostPrometheusConfig{ClusterLabel: "cluster_id"}
+	querier := newPrometheusMetricsQuerier(cfg, client, NewContextFactory(client, cfg))
+
+	res, err := querier.QueryInferencePromptTokens(start, end).Await()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var got float64
+	for _, r := range res {
+		got += r.Values["gemma:llm-prod"]
+	}
+	if got != 530 {
+		t.Errorf("chunked delta want 530, got %v", got)
+	}
+	if client.queries != 4 { // baseline + 3 chunks
+		t.Errorf("queries want 4 (baseline + 3 chunks), got %d", client.queries)
+	}
+}
+
+// The chunk span must come from the pinned integer endpoints, not from
+// truncating the fractional duration: with start at X.9s and end at
+// (X+60).8s the elapsed time is 59.9s, but the pinned span is
+// 1060 - 1000 = 60. The truncated-duration span (59) pinned the only chunk
+// at 1059, leaving the increment scraped in (1059, 1060] uncounted.
+func TestQueryCounterDelta_SpanFromPinnedEndpoints(t *testing.T) {
+	start := time.Unix(1000, 900*int64(time.Millisecond))
+	end := time.Unix(1060, 800*int64(time.Millisecond))
+
+	client := &chunkedPromClient{
+		baseline: `[` + engineSeries("a:4000", "100") + `]`,
+		chunks: map[int64]string{
+			// The chunk pinned at 1060 (the endpoint-derived span); the
+			// truncated-duration span would query 1059 instead and find
+			// nothing.
+			1060: `[{"metric":{"model_name":"gemma","namespace":"llm-prod","pod":"a:4000"},"values":[[1,"130"]]}]`,
+		},
+	}
+	cfg := &OpenCostPrometheusConfig{ClusterLabel: "cluster_id"}
+	querier := newPrometheusMetricsQuerier(cfg, client, NewContextFactory(client, cfg))
+
+	res, err := querier.QueryInferencePromptTokens(start, end).Await()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var got float64
+	for _, r := range res {
+		got += r.Values["gemma:llm-prod"]
+	}
+	if got != 30 {
+		t.Errorf("endpoint-derived span must count the final pinned second (baseline 100, sample 130), got %v", got)
 	}
 }

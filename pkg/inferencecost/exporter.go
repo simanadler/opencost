@@ -25,7 +25,9 @@ func NewExporter() *Exporter {
 				Name: "llm_total_hourly_cost",
 				Help: "Hourly infrastructure cost attributed to an LLM model. " +
 					"cost_basis=allocation reconciles to the infrastructure bill (includes idle and shared infra costs). " +
-					"cost_basis=usage reflects active compute only; idle and shared infra costs are excluded and it does NOT reconcile to the bill.",
+					"cost_basis=usage reflects active compute only; idle and shared infra costs are excluded, except persistent costs " +
+					"without an activity signal (PV storage, reserved GPUs without utilisation metrics), which are included. " +
+					"It does NOT reconcile to the bill.",
 			},
 			[]string{"model_name", "model_version", "namespace", "cost_basis", "workload_type"},
 		),
@@ -56,7 +58,9 @@ func NewExporter() *Exporter {
 		dimensionCost: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name: "llm_dimension_hourly_cost",
-				Help: "Hourly infrastructure cost attributed to an inference request dimension (tenant, workload, user).",
+				Help: "Hourly infrastructure cost attributed to an inference request dimension (tenant, workload, user). " +
+					"user_id is empty unless INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED is set: /metrics is unauthenticated, " +
+					"so per-user cost is collapsed across users (totals preserved) unless the operator opted in.",
 			},
 			[]string{"model_name", "namespace", "cost_basis", "tenant_id", "workload_id", "user_id"},
 		),
@@ -190,6 +194,17 @@ func (e *Exporter) Export(metrics []*InferenceCost, dimMetrics ...[]*InferenceCo
 	}
 
 	dims := dimMetrics[0]
+
+	// /metrics is unauthenticated, so per-user cost may only be published when
+	// the operator opted in via INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED
+	// — the same flag (plus admin auth) that gates user_id aggregation in the
+	// API. When disabled, rows are collapsed across users exactly like the
+	// API's non-admin mergeAcrossUsers: totals are preserved, user identities
+	// are not exposed, and per-user series cardinality is bounded.
+	if !isInferenceAttributionUserAggregationEnabled() {
+		dims = collapseUsers(dims)
+	}
+
 	for _, dm := range dims {
 		windowDuration := dm.Window.End.Sub(dm.Window.Start)
 		windowHours := windowDuration.Hours()
@@ -200,6 +215,11 @@ func (e *Exporter) Export(metrics []*InferenceCost, dimMetrics ...[]*InferenceCo
 		for _, basis := range []CostBasis{CostBasisUsage, CostBasisAllocation} {
 			basisStr := string(basis)
 			hourlyCost := totalCostForBasis(dm, basis) / windowHours
+			// Add, not Set: dimension rows are Reset() at the start of each
+			// export, and rows sharing a label set must accumulate rather
+			// than overwrite each other (the collector normalizes
+			// producer-supplied reserved identities, but the exporter should
+			// not silently drop cost if a collision ever recurs).
 			e.dimensionCost.WithLabelValues(
 				dm.Properties.ModelName,
 				dm.Properties.Namespace,
@@ -207,7 +227,7 @@ func (e *Exporter) Export(metrics []*InferenceCost, dimMetrics ...[]*InferenceCo
 				dm.Properties.TenantID,
 				dm.Properties.WorkloadID,
 				dm.Properties.UserID,
-			).Set(hourlyCost)
+			).Add(hourlyCost)
 		}
 	}
 
@@ -248,4 +268,78 @@ func totalCostForBasis(m *InferenceCost, basis CostBasis) float64 {
 		return m.UsageTotalCost
 	}
 	return m.AllocationTotalCost
+}
+
+// collapseUsers merges dimension rows that differ only by user, clearing the
+// user identity and summing costs and tokens. It mirrors
+// InferenceCostSet.mergeAcrossUsers for the exporter's []*InferenceCost
+// input, so /metrics carries the same user-collapsed totals a non-admin API
+// consumer sees. Rows without a user identity are returned unchanged.
+func collapseUsers(rows []*InferenceCost) []*InferenceCost {
+	hasUsers := false
+	for _, r := range rows {
+		if r.Properties.UserID != "" {
+			hasUsers = true
+			break
+		}
+	}
+	if !hasUsers {
+		return rows
+	}
+
+	type rowKey struct {
+		model, namespace, tenant, workload string
+	}
+	merged := make(map[rowKey]*InferenceCost)
+	out := make([]*InferenceCost, 0, len(rows))
+	for _, r := range rows {
+		k := rowKey{
+			model:     r.Properties.ModelName,
+			namespace: r.Properties.Namespace,
+			tenant:    r.Properties.TenantID,
+			workload:  r.Properties.WorkloadID,
+		}
+		if existing, ok := merged[k]; ok {
+			mergeDimensionRow(existing, r)
+			continue
+		}
+		clone := *r
+		clone.Properties.UserID = ""
+		merged[k] = &clone
+		out = append(out, &clone)
+	}
+	return out
+}
+
+// mergeDimensionRow sums src's additive fields into dst. Derived per-million
+// rates are recomputed from the summed totals so they stay consistent.
+func mergeDimensionRow(dst, src *InferenceCost) {
+	dst.AllocationTotalCost += src.AllocationTotalCost
+	dst.UsageTotalCost += src.UsageTotalCost
+	dst.PromptTokens += src.PromptTokens
+	dst.GenerationTokens += src.GenerationTokens
+	dst.TotalTokens += src.TotalTokens
+	dst.EstimatedPromptTokens += src.EstimatedPromptTokens
+	dst.EstimatedCompletionTokens += src.EstimatedCompletionTokens
+
+	for _, basis := range []CostBasis{CostBasisAllocation, CostBasisUsage} {
+		if dst.InputCost == nil {
+			dst.InputCost = make(map[CostBasis]float64)
+		}
+		if dst.OutputCost == nil {
+			dst.OutputCost = make(map[CostBasis]float64)
+		}
+		dst.InputCost[basis] += src.InputCost[basis]
+		dst.OutputCost[basis] += src.OutputCost[basis]
+	}
+
+	if dst.TotalTokens > 0 {
+		if dst.CostPerMillionTokens == nil {
+			dst.CostPerMillionTokens = make(map[CostBasis]float64)
+		}
+		dst.CostPerMillionTokens[CostBasisAllocation] = dst.AllocationTotalCost / dst.TotalTokens * 1_000_000
+		dst.CostPerMillionTokens[CostBasisUsage] = dst.UsageTotalCost / dst.TotalTokens * 1_000_000
+	}
+
+	dst.Approximate = dst.Approximate || src.Approximate
 }

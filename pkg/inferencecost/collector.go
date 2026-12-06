@@ -4,16 +4,15 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"strings"
 	"time"
 
+	"github.com/opencost/opencost/core/pkg/attribution"
 	"github.com/opencost/opencost/core/pkg/filter/allocation"
 	"github.com/opencost/opencost/core/pkg/filter/ops"
 	"github.com/opencost/opencost/core/pkg/log"
 	"github.com/opencost/opencost/core/pkg/opencost"
 	"github.com/opencost/opencost/core/pkg/source"
-	"gopkg.in/yaml.v2"
 )
 
 // AllocationQuerier is the subset of the cost model needed to fetch per-model
@@ -44,6 +43,21 @@ func NewCollector(config *Config, querier AllocationQuerier, metricsQuerier sour
 // CollectMetrics queries all data sources and returns one InferenceCost per
 // model/namespace combination and the dimension tokens result.
 func (c *Collector) CollectMetrics(ctx context.Context, start, end time.Time) ([]*InferenceCost, *source.InferenceDimensionResult, error) {
+	return c.collectMetrics(ctx, start, end, true)
+}
+
+// CollectModelMetrics is CollectMetrics without the attribution-dimension
+// query. Requests that aggregate only model-level dimensions discard the
+// dimension tokens, and that query downloads raw samples for every producer
+// identity over the whole window — unbounded by the attribution sub-step
+// limit — so model-only requests must not issue it. The periodic runner,
+// which exports dimension metrics, keeps using CollectMetrics.
+func (c *Collector) CollectModelMetrics(ctx context.Context, start, end time.Time) ([]*InferenceCost, error) {
+	modelCosts, _, err := c.collectMetrics(ctx, start, end, false)
+	return modelCosts, err
+}
+
+func (c *Collector) collectMetrics(ctx context.Context, start, end time.Time, includeDimensions bool) ([]*InferenceCost, *source.InferenceDimensionResult, error) {
 	// --- Infrastructure costs from OpenCost allocation layer ---
 	allocationCosts, err := c.queryAllocationCosts(ctx, start, end)
 	if err != nil {
@@ -58,7 +72,10 @@ func (c *Collector) CollectMetrics(ctx context.Context, start, end time.Time) ([
 	outputTimeFuture := c.metricsQuerier.QueryInferenceOutputProcessingTime(start, end)
 	cachedTokensFuture := c.metricsQuerier.QueryInferenceCachedTokens(start, end)
 	cacheConfigFuture := c.metricsQuerier.QueryInferenceCacheConfig(end)
-	dimTokensFuture := c.metricsQuerier.QueryInferenceDimensionTokens(start, end)
+	var dimTokensFuture *source.Future[source.InferenceDimensionResult]
+	if includeDimensions {
+		dimTokensFuture = c.metricsQuerier.QueryInferenceDimensionTokens(start, end)
+	}
 
 	// Await required metrics (prompt and generation tokens)
 	promptTokensResults, err := promptTokensFuture.Await()
@@ -106,11 +123,13 @@ func (c *Collector) CollectMetrics(ctx context.Context, start, end time.Time) ([
 
 	// --- Attribution dimension tokens ---
 	var dimResult *source.InferenceDimensionResult
-	if dimTokensResults, err := dimTokensFuture.Await(); err != nil {
-		log.Warnf("InferenceCost: failed to query dimension tokens: %v", err)
-		dimResult = &source.InferenceDimensionResult{Values: make(map[source.InferenceDimensionKey]*source.InferenceDimensionTokens)}
-	} else {
-		dimResult = mergeDimensionResults(dimTokensResults)
+	if dimTokensFuture != nil {
+		if dimTokensResults, err := dimTokensFuture.Await(); err != nil {
+			log.Warnf("InferenceCost: failed to query dimension tokens: %v", err)
+			dimResult = &source.InferenceDimensionResult{Values: make(map[source.InferenceDimensionKey]*source.InferenceDimensionTokens)}
+		} else {
+			dimResult = mergeDimensionResults(dimTokensResults)
+		}
 	}
 
 	modelCosts := c.combineMetrics(allocationCosts, promptTokens, generationTokens,
@@ -697,39 +716,16 @@ func mergeDimensionResults(results []*source.InferenceDimensionResult) *source.I
 	return out
 }
 
+// loadProducerMappings returns the attribution producer mappings: from the
+// config file (memoized on its modification time — this runs per attribution
+// sub-window, so re-reading the file per call would cost hundreds of reads
+// and parses per long query), or from the config fields when no file is set.
 func (c *Collector) loadProducerMappings() []*ProducerMapping {
 	if c.config.AttributionConfigPath != "" {
-		data, err := os.ReadFile(c.config.AttributionConfigPath)
+		mappings, err := attribution.LoadFileCached(c.config.AttributionConfigPath)
 		if err != nil {
-			log.Errorf("InferenceCost: failed to read attribution config at %s: %v", c.config.AttributionConfigPath, err)
+			log.Errorf("InferenceCost: failed to load attribution config: %v", err)
 			return nil
-		}
-		var cfg struct {
-			Producers []ProducerMapping `yaml:"producers"`
-		}
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			log.Errorf("InferenceCost: failed to parse attribution config YAML: %v", err)
-			return nil
-		}
-		var mappings []*ProducerMapping
-		for i := range cfg.Producers {
-			p := cfg.Producers[i]
-			if p.Name == "" {
-				p.Name = "default"
-			}
-			if p.TenantLabel == "" {
-				p.TenantLabel = "tenant_id"
-			}
-			if p.ModelLabel == "" {
-				p.ModelLabel = "serving_model"
-			}
-			if p.NamespaceLabel == "" {
-				p.NamespaceLabel = "deployment_namespace"
-			}
-			if p.IdentitySentinel == "" {
-				p.IdentitySentinel = "unattributed"
-			}
-			mappings = append(mappings, &p)
 		}
 		return mappings
 	}
@@ -748,18 +744,7 @@ func (c *Collector) loadProducerMappings() []*ProducerMapping {
 		IdentitySentinel:            c.config.AttributionIdentitySentinel,
 		UserSentinel:                c.config.AttributionUserSentinel,
 	}
-	if p.TenantLabel == "" {
-		p.TenantLabel = "tenant_id"
-	}
-	if p.ModelLabel == "" {
-		p.ModelLabel = "serving_model"
-	}
-	if p.NamespaceLabel == "" {
-		p.NamespaceLabel = "deployment_namespace"
-	}
-	if p.IdentitySentinel == "" {
-		p.IdentitySentinel = "unattributed"
-	}
+	attribution.ApplyDefaults(p)
 	return []*ProducerMapping{p}
 }
 
@@ -830,6 +815,59 @@ func shortModelName(model string) string {
 	return model
 }
 
+// idleTenantSentinel is the tenant under which non-token-driven (idle) engine
+// cost is reported when no idle-owner workload is configured.
+const idleTenantSentinel = "__idle__"
+
+// idleCostEpsilon is the minimum idle allocation cost for which an idle row is
+// emitted. Below it the row would carry no signal and only add noise.
+const idleCostEpsilon = 1e-9
+
+// isReservedDimensionIdentity reports whether v is one of the reserved
+// identity values carried by the synthetic dimension rows: "__unmetered__"
+// (the remainder row) and "__idle__" (the idle row). Producer-supplied
+// identities matching these are normalized to "__unidentified__" so an
+// attributed row can never share labels with a synthetic row.
+func isReservedDimensionIdentity(v string) bool {
+	return v == "__unmetered__" || v == idleTenantSentinel
+}
+
+// busyFraction estimates the fraction of the model's window during which the
+// engine was actively processing requests, from the vLLM prefill+decode
+// timing metrics. Cost incurred while the engine was not processing —
+// keep-alive holding capacity, model loading, scale-down delay — is not
+// token-driven and must not be attributed to token senders.
+//
+// The timing metrics sum per-request durations, so concurrent requests can
+// push the sum above wall-clock time; the result is clamped to [0, 1] (a sum
+// above wall time means the engine was saturated, i.e. fully busy).
+//
+// When the timing metrics are unavailable (zero) the function degrades to a
+// token-presence heuristic: a window with tokens is treated as fully busy
+// (f=1, the pre-decomposition behaviour) and a window without tokens as
+// fully idle (f=0).
+func busyFraction(mc *InferenceCost) float64 {
+	wall := mc.Window.End.Sub(mc.Window.Start).Seconds()
+	proc := mc.InputProcessingTime + mc.OutputProcessingTime
+	if proc <= 0 {
+		if mc.TotalTokens > 0 {
+			return 1
+		}
+		return 0
+	}
+	if wall <= 0 {
+		return 1
+	}
+	f := proc / wall
+	if f < 0 {
+		return 0
+	}
+	if f > 1 {
+		return 1
+	}
+	return f
+}
+
 // BuildDimensionCosts attributes model infrastructure costs to tenant/workload/user dimensions.
 // It also returns the number of unmatched attribution keys per producer for this
 // call. The counts are returned rather than stored on the Collector because the
@@ -886,10 +924,41 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 	unmatchedByProducer := make(map[string]float64)
 	producersByDeployment := make(map[string]map[string]bool)
 
+	// registerProducer records that a producer attributed tokens against the
+	// (model, namespace) deployment, for the overlapping-producers
+	// double-counting warning below. Namespace-less keys are registered only
+	// after their namespace is resolved, so keys that reach a deployment via
+	// resolution count against that deployment too — without this, a producer
+	// with a broad (or empty) namespace scope could attribute onto a
+	// deployment alongside a scoped producer without triggering the warning.
+	// The deployment is keyed by the matched model cost's canonical name and
+	// namespace, so producers emitting different spellings of the same
+	// deployment ("org/model" vs "model") are counted against it together.
+	// The match is supplied by the caller (resolved once per entry), not
+	// re-resolved here.
+	registerProducer := func(match *InferenceCost, producer string) {
+		if match == nil {
+			// The key does not join a model entry; there is no deployment to
+			// register it against (the unmatched counters below report it).
+			return
+		}
+		depKey := modelNamespaceKey(match.Properties.ModelName, match.Properties.Namespace)
+		if producersByDeployment[depKey] == nil {
+			producersByDeployment[depKey] = make(map[string]bool)
+		}
+		producersByDeployment[depKey][producer] = true
+	}
+
+	// resolvedEntry is one attribution key with its tokens and its resolved
+	// model-cost match. The match is resolved exactly once, when the entry is
+	// built, and reused by the counting, merging and cost loops below — the
+	// fallback in findMatchingModelCost is a linear scan over all model
+	// costs, so re-resolving per loop was quadratic in attribution keys.
 	type resolvedEntry struct {
 		key         source.InferenceDimensionKey
 		tokens      source.InferenceDimensionTokens
 		approximate bool
+		match       *InferenceCost
 	}
 	var entries []resolvedEntry
 
@@ -914,22 +983,20 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		}
 
 		inScopeCountByProducer[dimKey.Producer]++
-		if dimKey.Namespace != "" {
-			depKey := modelNamespaceKey(dimKey.ServingModel, dimKey.Namespace)
-			if producersByDeployment[depKey] == nil {
-				producersByDeployment[depKey] = make(map[string]bool)
-			}
-			producersByDeployment[depKey][dimKey.Producer] = true
-		}
 
-		// Missing identity normalization
+		// Missing identity normalization. Producer-supplied values matching
+		// the reserved sentinels of the synthetic rows ("__unmetered__" for
+		// the remainder, "__idle__" for idle) are normalized as well: they
+		// would otherwise create attributed rows with the same labels as
+		// those synthetic rows, whose costs the exporter's per-label gauges
+		// would overwrite.
 		tenantID := dimKey.TenantID
-		if tenantID == "" || (identitySentinel != "" && tenantID == identitySentinel) {
+		if tenantID == "" || isReservedDimensionIdentity(tenantID) || (identitySentinel != "" && tenantID == identitySentinel) {
 			tenantID = "__unidentified__"
 		}
 		workloadID := dimKey.WorkloadID
 		if workloadLabelConfigured {
-			if workloadID == "" || (identitySentinel != "" && workloadID == identitySentinel) {
+			if workloadID == "" || isReservedDimensionIdentity(workloadID) || (identitySentinel != "" && workloadID == identitySentinel) {
 				workloadID = "__unidentified__"
 			}
 		} else {
@@ -997,7 +1064,8 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 									ServingModel: dimKey.ServingModel,
 									Namespace:    mc.Properties.Namespace,
 								}
-								entries = append(entries, resolvedEntry{key: splitKey, tokens: splitTokens, approximate: true})
+								registerProducer(mc, dimKey.Producer)
+								entries = append(entries, resolvedEntry{key: splitKey, tokens: splitTokens, approximate: true, match: mc})
 							}
 						}
 						continue
@@ -1006,6 +1074,12 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			}
 		}
 
+		// The namespace is final here (either labeled from the start or
+		// resolved above), so the key's deployment is now known. Resolve the
+		// model-cost match once and reuse it for the overlap registration and
+		// for the counting, merging and cost loops below.
+		match := findMatchingModelCost(dimKey.ServingModel, ns)
+		registerProducer(match, dimKey.Producer)
 		splitKey := source.InferenceDimensionKey{
 			Producer:     dimKey.Producer,
 			UserID:       userID,
@@ -1014,12 +1088,11 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			ServingModel: dimKey.ServingModel,
 			Namespace:    ns,
 		}
-		entries = append(entries, resolvedEntry{key: splitKey, tokens: *tokens, approximate: false})
+		entries = append(entries, resolvedEntry{key: splitKey, tokens: *tokens, approximate: false, match: match})
 	}
 
 	for _, entry := range entries {
-		matched := findMatchingModelCost(entry.key.ServingModel, entry.key.Namespace)
-		if matched == nil {
+		if entry.match == nil {
 			unmatchedByProducer[entry.key.Producer]++
 			log.Warnf("InferenceCost: unmatched attribution key (producer=%s, model=%s, ns=%s)", entry.key.Producer, entry.key.ServingModel, entry.key.Namespace)
 		} else {
@@ -1057,24 +1130,26 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		EstimatedPromptTokens     float64
 		EstimatedCompletionTokens float64
 		Approximate               bool
+		// mc is the model-cost match resolved for this identity (shared by
+		// every entry that merged into it), reused by the cost loop below.
+		mc *InferenceCost
 	}
 
 	merged := make(map[identityKey]*identityAcc)
 	for _, entry := range entries {
-		matched := findMatchingModelCost(entry.key.ServingModel, entry.key.Namespace)
-		if matched == nil {
+		if entry.match == nil {
 			continue
 		}
 		idk := identityKey{
 			UserID:       entry.key.UserID,
 			TenantID:     entry.key.TenantID,
 			WorkloadID:   entry.key.WorkloadID,
-			ServingModel: matched.Properties.ModelName,
-			Namespace:    matched.Properties.Namespace,
+			ServingModel: entry.match.Properties.ModelName,
+			Namespace:    entry.match.Properties.Namespace,
 		}
 		acc, ok := merged[idk]
 		if !ok {
-			acc = &identityAcc{}
+			acc = &identityAcc{mc: entry.match}
 			merged[idk] = acc
 		}
 		acc.PromptTokens += entry.tokens.PromptTokens
@@ -1088,13 +1163,21 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 
 	dimCostsByModelNs := make(map[string][]*InferenceCost)
 	for idk, acc := range merged {
-		mc := findMatchingModelCost(idk.ServingModel, idk.Namespace)
+		mc := acc.mc
 		if mc == nil {
 			continue
 		}
 
-		allocInRate := mc.InputCostPerMillionTokens[CostBasisAllocation]
-		allocOutRate := mc.OutputCostPerMillionTokens[CostBasisAllocation]
+		// Busy fraction of the model's window: only the token-driven share of
+		// the allocation-basis cost is attributable to token senders. The
+		// idle share is reserved for the idle row built in the reconciliation
+		// loop below. The usage basis is already utilisation-scaled by the
+		// collector (extractAllocationResults), so its full cost remains
+		// attributable; any residual gap is caught by the remainder logic.
+		f := busyFraction(mc)
+
+		allocInRate := mc.InputCostPerMillionTokens[CostBasisAllocation] * f
+		allocOutRate := mc.OutputCostPerMillionTokens[CostBasisAllocation] * f
 		usageInRate := mc.InputCostPerMillionTokens[CostBasisUsage]
 		usageOutRate := mc.OutputCostPerMillionTokens[CostBasisUsage]
 
@@ -1127,8 +1210,8 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			PromptTokens:               acc.PromptTokens,
 			GenerationTokens:           acc.GenerationTokens,
 			TotalTokens:                acc.PromptTokens + acc.GenerationTokens,
-			EstimatedPromptTokens:     acc.EstimatedPromptTokens,
-			EstimatedCompletionTokens: acc.EstimatedCompletionTokens,
+			EstimatedPromptTokens:      acc.EstimatedPromptTokens,
+			EstimatedCompletionTokens:  acc.EstimatedCompletionTokens,
 			InputCost:                  map[CostBasis]float64{CostBasisAllocation: allocInputCost, CostBasisUsage: usageInputCost},
 			OutputCost:                 map[CostBasis]float64{CostBasisAllocation: allocOutputCost, CostBasisUsage: usageOutputCost},
 			CostPerMillionTokens:       make(map[CostBasis]float64),
@@ -1158,6 +1241,15 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		key := modelNamespaceKey(mc.Properties.ModelName, mc.Properties.Namespace)
 		rows := dimCostsByModelNs[key]
 
+		// Decompose the model's cost by driver. The busy share (f) of the
+		// allocation-basis cost is attributable to token senders; the idle
+		// share is carried by the idle row below. The usage basis is already
+		// activity-scaled, so it stays fully attributable.
+		f := busyFraction(mc)
+		attributableAlloc := mc.AllocationTotalCost * f
+		idleAlloc := mc.AllocationTotalCost - attributableAlloc
+		attributableUsage := mc.UsageTotalCost
+
 		sumAllocCost := 0.0
 		sumUsageCost := 0.0
 		sumPromptTokens := 0.0
@@ -1178,8 +1270,8 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		}
 
 		var remainderAlloc, remainderUsage float64
-		if sumAllocCost > mc.AllocationTotalCost && sumAllocCost > 0 {
-			scaleAlloc := mc.AllocationTotalCost / sumAllocCost
+		if sumAllocCost > attributableAlloc && sumAllocCost > 0 {
+			scaleAlloc := attributableAlloc / sumAllocCost
 			for _, row := range rows {
 				row.InputCost[CostBasisAllocation] *= scaleAlloc
 				row.OutputCost[CostBasisAllocation] *= scaleAlloc
@@ -1188,11 +1280,11 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			}
 			remainderAlloc = 0.0
 		} else {
-			remainderAlloc = math.Max(0, mc.AllocationTotalCost-sumAllocCost)
+			remainderAlloc = math.Max(0, attributableAlloc-sumAllocCost)
 		}
 
-		if sumUsageCost > mc.UsageTotalCost && sumUsageCost > 0 {
-			scaleUsage := mc.UsageTotalCost / sumUsageCost
+		if sumUsageCost > attributableUsage && sumUsageCost > 0 {
+			scaleUsage := attributableUsage / sumUsageCost
 			for _, row := range rows {
 				row.InputCost[CostBasisUsage] *= scaleUsage
 				row.OutputCost[CostBasisUsage] *= scaleUsage
@@ -1201,7 +1293,7 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			}
 			remainderUsage = 0.0
 		} else {
-			remainderUsage = math.Max(0, mc.UsageTotalCost-sumUsageCost)
+			remainderUsage = math.Max(0, attributableUsage-sumUsageCost)
 		}
 
 		remPromptTokens := math.Max(0, mc.PromptTokens-sumPromptTokens)
@@ -1209,19 +1301,27 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		remTotalTokens := remPromptTokens + remCompTokens
 
 		// Split each basis' remainder using the model's residual directional
-		// costs (model input/output cost minus what the rows already carry),
-		// so the model's different input and output rates are preserved.
-		// Over-attribution in one direction clamps that residual at zero; the
-		// residuals are then normalised to the (reconciled) total remainder.
-		// With no directional residual, fall back to the remaining token mix.
+		// costs (attributable input/output cost minus what the rows already
+		// carry), so the model's different input and output rates are
+		// preserved. Over-attribution in one direction clamps that residual
+		// at zero; the residuals are then normalised to the (reconciled)
+		// total remainder. With no directional residual, fall back to the
+		// remaining token mix.
 		splitRemainder := func(basis CostBasis, remainder float64) (remIn, remOut float64) {
 			var rowsIn, rowsOut float64
 			for _, row := range rows {
 				rowsIn += row.InputCost[basis]
 				rowsOut += row.OutputCost[basis]
 			}
-			resIn := math.Max(0, mc.InputCost[basis]-rowsIn)
-			resOut := math.Max(0, mc.OutputCost[basis]-rowsOut)
+			// On the allocation basis only the busy share of the directional
+			// cost is attributable; the usage basis is fully attributable.
+			attrIn, attrOut := mc.InputCost[basis], mc.OutputCost[basis]
+			if basis == CostBasisAllocation {
+				attrIn *= f
+				attrOut *= f
+			}
+			resIn := math.Max(0, attrIn-rowsIn)
+			resOut := math.Max(0, attrOut-rowsOut)
 			switch {
 			case resIn+resOut > 0:
 				remIn = remainder * resIn / (resIn + resOut)
@@ -1265,7 +1365,54 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			Timestamp:                  mc.Timestamp,
 		}
 
+		// Idle row: the non-token-driven share of the model's allocation-basis
+		// cost — cost incurred while the engine held capacity without
+		// processing requests (keep-alive, model loading, scale-down delay).
+		// It carries zero tokens by construction and is owned by the
+		// configured idle-owner workload (e.g. a keep-alive deployment) or the
+		// "__idle__" sentinel tenant when no owner is configured. The usage
+		// basis is already activity-scaled, so idle carries no usage cost.
 		allRows := append(rows, remRow)
+		if idleAlloc > idleCostEpsilon {
+			// Split directionally by the model's input/output mix so
+			// InputCost+OutputCost keeps summing to the row's total; the
+			// split carries no per-token meaning (the row has no tokens).
+			modelIn, modelOut := mc.InputCost[CostBasisAllocation], mc.OutputCost[CostBasisAllocation]
+			idleIn := idleAlloc / 2.0
+			if modelIn+modelOut > 0 {
+				idleIn = idleAlloc * modelIn / (modelIn + modelOut)
+			}
+			idleRow := &InferenceCost{
+				Properties: InferenceCostProperties{
+					ModelName:      mc.Properties.ModelName,
+					ModelVersion:   mc.Properties.ModelVersion,
+					Namespace:      mc.Properties.Namespace,
+					Cluster:        mc.Properties.Cluster,
+					Pod:            mc.Properties.Pod,
+					Controller:     mc.Properties.Controller,
+					ControllerKind: mc.Properties.ControllerKind,
+					Container:      mc.Properties.Container,
+					WorkloadType:   mc.Properties.WorkloadType,
+					TenantID:       idleTenantSentinel,
+					WorkloadID:     c.config.AttributionIdleWorkloadID,
+					UserID:         "",
+				},
+				Window:                     mc.Window,
+				AllocationTotalCost:        idleAlloc,
+				UsageTotalCost:             0,
+				PromptTokens:               0,
+				GenerationTokens:           0,
+				TotalTokens:                0,
+				InputCost:                  map[CostBasis]float64{CostBasisAllocation: idleIn, CostBasisUsage: 0},
+				OutputCost:                 map[CostBasis]float64{CostBasisAllocation: idleAlloc - idleIn, CostBasisUsage: 0},
+				CostPerMillionTokens:       make(map[CostBasis]float64),
+				InputCostPerMillionTokens:  make(map[CostBasis]float64),
+				OutputCostPerMillionTokens: make(map[CostBasis]float64),
+				AllocationMethod:           mc.AllocationMethod,
+				Timestamp:                  mc.Timestamp,
+			}
+			allRows = append(allRows, idleRow)
+		}
 		for _, row := range allRows {
 			if row.TotalTokens > 0 {
 				row.CostPerMillionTokens[CostBasisAllocation] = row.AllocationTotalCost / row.TotalTokens * 1_000_000.0

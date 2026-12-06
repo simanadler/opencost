@@ -1,6 +1,10 @@
 package inferencecost
 
-import "time"
+import (
+	"time"
+
+	"github.com/opencost/opencost/core/pkg/attribution"
+)
 
 // CostBasis defines whether costs are usage-based or allocation-based.
 type CostBasis string
@@ -133,29 +137,14 @@ type InferenceCost struct {
 	Timestamp time.Time
 }
 
-// ProducerScope defines scope filtering for an attribution producer.
-type ProducerScope struct {
-	ServingModels        []string `yaml:"servingModels" json:"servingModels"`
-	ExcludeServingModels []string `yaml:"excludeServingModels" json:"excludeServingModels"`
-	Namespaces           []string `yaml:"namespaces" json:"namespaces"`
-}
+// ProducerScope and ProducerMapping are the attribution producer-mapping
+// configuration, shared with the metrics sources that query attribution
+// series. The definition lives in core/pkg/attribution so the collector and
+// the sources parse the same file format with one implementation; the
+// aliases preserve this package's exported API.
+type ProducerScope = attribution.ProducerScope
 
-// ProducerMapping defines the configuration for a single attribution producer.
-type ProducerMapping struct {
-	Name                        string        `yaml:"name" json:"name"`
-	InputTokensSeries           string        `yaml:"inputTokensSeries" json:"inputTokensSeries"`
-	OutputTokensSeries          string        `yaml:"outputTokensSeries" json:"outputTokensSeries"`
-	InputTokensEstimatedSeries  string        `yaml:"inputTokensEstimatedSeries" json:"inputTokensEstimatedSeries"`
-	OutputTokensEstimatedSeries string        `yaml:"outputTokensEstimatedSeries" json:"outputTokensEstimatedSeries"`
-	TenantLabel                 string        `yaml:"tenantLabel" json:"tenantLabel"`
-	WorkloadLabel               string        `yaml:"workloadLabel" json:"workloadLabel"`
-	UserLabel                   string        `yaml:"userLabel" json:"userLabel"`
-	ModelLabel                  string        `yaml:"modelLabel" json:"modelLabel"`
-	NamespaceLabel              string        `yaml:"namespaceLabel" json:"namespaceLabel"`
-	IdentitySentinel            string        `yaml:"identitySentinel" json:"identitySentinel"`
-	UserSentinel                string        `yaml:"userSentinel" json:"userSentinel"`
-	Scope                       ProducerScope `yaml:"scope" json:"scope"`
-}
+type ProducerMapping = attribution.ProducerMapping
 
 // Config holds configuration for the inference cost collector.
 type Config struct {
@@ -207,6 +196,22 @@ type Config struct {
 	AttributionOverattributionTolerance float64
 	AttributionReferenceEngine          string
 	AttributionUserAggregationEnabled   bool
+
+	// MaxAttributionStep bounds the sub-step duration used for dimension
+	// attribution over long windows. Token-proportional attribution is only
+	// fair while the per-token rate is roughly constant, so windows that
+	// request attribution dimensions are divided into sub-steps of at most
+	// this length; cost incurred in sub-steps with no attributed traffic
+	// cannot be smeared onto token senders active elsewhere in the window.
+	// Configurable via INFERENCE_COST_MAX_STEP. Default 5 minutes.
+	MaxAttributionStep time.Duration
+
+	// AttributionIdleWorkloadID optionally names the workload that owns idle
+	// (non-token-driven) engine cost — e.g. a keep-alive workload holding
+	// engine capacity between bursts. When empty, idle cost is reported under
+	// the "__idle__" sentinel tenant. Configurable via
+	// INFERENCE_ATTRIBUTION_IDLE_WORKLOAD_ID.
+	AttributionIdleWorkloadID string
 }
 
 const (
@@ -249,5 +254,7 @@ func DefaultConfig() *Config {
 		AttributionOverattributionTolerance: getAttributionOverattributionTolerance(),
 		AttributionReferenceEngine:          getAttributionReferenceEngine(),
 		AttributionUserAggregationEnabled:   isInferenceAttributionUserAggregationEnabled(),
+		MaxAttributionStep:                  getInferenceCostMaxStep(),
+		AttributionIdleWorkloadID:           getAttributionIdleWorkloadID(),
 	}
 }

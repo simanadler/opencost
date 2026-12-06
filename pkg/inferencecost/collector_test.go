@@ -1,13 +1,18 @@
 package inferencecost
 
 import (
+	"bytes"
 	"context"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+
+	"github.com/opencost/opencost/core/pkg/log"
 	"github.com/opencost/opencost/core/pkg/opencost"
 	"github.com/opencost/opencost/core/pkg/source"
 )
@@ -1714,5 +1719,508 @@ func TestBuildDimensionCosts_RemainderKeepsDirectionalRates(t *testing.T) {
 	}
 	if math.Abs(rem.InputCost[CostBasisUsage]-5.0) > 1e-9 || math.Abs(rem.OutputCost[CostBasisUsage]-10.0) > 1e-9 {
 		t.Errorf("usage remainder want $5/$10, got $%f/$%f", rem.InputCost[CostBasisUsage], rem.OutputCost[CostBasisUsage])
+	}
+}
+
+// --- busy fraction ---
+
+func TestBusyFraction(t *testing.T) {
+	start := time.Now().Add(-time.Hour)
+	end := time.Now()
+
+	tests := []struct {
+		name string
+		mc   *InferenceCost
+		want float64
+	}{
+		{
+			name: "timing present, half the window busy",
+			mc: &InferenceCost{
+				InputProcessingTime:  900,
+				OutputProcessingTime: 900,
+				TotalTokens:          1000,
+			},
+			want: 0.5,
+		},
+		{
+			name: "concurrent requests push sum past wall time: clamped to 1",
+			mc: &InferenceCost{
+				InputProcessingTime:  3600,
+				OutputProcessingTime: 3600,
+				TotalTokens:          1000,
+			},
+			want: 1,
+		},
+		{
+			name: "timing absent but tokens present: heuristic f=1",
+			mc: &InferenceCost{
+				TotalTokens: 1000,
+			},
+			want: 1,
+		},
+		{
+			name: "timing absent and no tokens: fully idle",
+			mc:   &InferenceCost{},
+			want: 0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.mc.Window.Start = start
+			tc.mc.Window.End = end
+			if got := busyFraction(tc.mc); math.Abs(got-tc.want) > 1e-9 {
+				t.Errorf("busyFraction = %f, want %f", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBuildDimensionCosts_IdleCostNotAttributedToTenants is the core
+// regression test for the attribution smearing bug: in a window that mixes
+// traffic with idle time (keep-alive, warm-up, scale-down delay), the idle
+// share of the allocation-basis cost must land in the idle row, not be
+// spread across the window's token senders.
+//
+// Model: 1h window, $30 alloc / $15 usage, 1M prompt + 1M gen, 30 minutes of
+// processing time -> f = 0.5. Attributable alloc = $15, idle alloc = $15.
+// The usage basis is already activity-scaled and stays fully attributable.
+func TestBuildDimensionCosts_IdleCostNotAttributedToTenants(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	c := &Collector{config: cfg}
+
+	mc := makeTestModelCost("llama-3-70b", "llm-prod", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+	// Fixed 1h window so f is exactly 0.5 (a now-derived window varies by
+	// microseconds and makes the expected values drift).
+	winStart := time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+	mc.Window.Start = winStart
+	mc.Window.End = winStart.Add(time.Hour)
+	mc.InputProcessingTime = 900  // 15 min prefill
+	mc.OutputProcessingTime = 900 // 15 min decode -> f = 1800/3600 = 0.5
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			{
+				Producer:     "default",
+				TenantID:     "tenant-a",
+				WorkloadID:   "w1",
+				ServingModel: "llama-3-70b",
+				Namespace:    "llm-prod",
+			}: {
+				PromptTokens:     400000,
+				CompletionTokens: 200000,
+			},
+			{
+				Producer:     "default",
+				TenantID:     "tenant-b",
+				WorkloadID:   "w2",
+				ServingModel: "llama-3-70b",
+				Namespace:    "llm-prod",
+			}: {
+				PromptTokens:     600000,
+				CompletionTokens: 800000,
+			},
+		},
+	}
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, dimTokens)
+	if len(results) != 4 { // tenant-a, tenant-b, __unmetered__, __idle__
+		t.Fatalf("expected 4 dimension entries, got %d", len(results))
+	}
+
+	var tenantA, tenantB, unmetered, idle *InferenceCost
+	for _, r := range results {
+		switch r.Properties.TenantID {
+		case "tenant-a":
+			tenantA = r
+		case "tenant-b":
+			tenantB = r
+		case "__unmetered__":
+			unmetered = r
+		case idleTenantSentinel:
+			idle = r
+		}
+	}
+	if tenantA == nil || tenantB == nil || unmetered == nil || idle == nil {
+		t.Fatalf("missing expected entries: a=%v b=%v unmetered=%v idle=%v", tenantA, tenantB, unmetered, idle)
+	}
+
+	// Effective alloc rates are the model rates scaled by f=0.5: $5/M in, $10/M out.
+	// Tenant A: 400k*$5 + 200k*$10 = $4 alloc; usage rates unscaled: 400k*$5 + 200k*$10 = $4.
+	if math.Abs(tenantA.AllocationTotalCost-4.0) > 1e-6 {
+		t.Errorf("tenantA AllocationTotalCost want 4.0, got %f", tenantA.AllocationTotalCost)
+	}
+	if math.Abs(tenantA.UsageTotalCost-4.0) > 1e-6 {
+		t.Errorf("tenantA UsageTotalCost want 4.0, got %f", tenantA.UsageTotalCost)
+	}
+	// Tenant B: 600k*$5 + 800k*$10 = $11 alloc and usage.
+	if math.Abs(tenantB.AllocationTotalCost-11.0) > 1e-6 {
+		t.Errorf("tenantB AllocationTotalCost want 11.0, got %f", tenantB.AllocationTotalCost)
+	}
+	if math.Abs(tenantB.UsageTotalCost-11.0) > 1e-6 {
+		t.Errorf("tenantB UsageTotalCost want 11.0, got %f", tenantB.UsageTotalCost)
+	}
+
+	// Idle row: the non-token-driven half of the allocation cost, no tokens,
+	// no usage cost (usage basis is already activity-scaled).
+	if math.Abs(idle.AllocationTotalCost-15.0) > 1e-6 {
+		t.Errorf("idle AllocationTotalCost want 15.0, got %f", idle.AllocationTotalCost)
+	}
+	if idle.UsageTotalCost != 0 {
+		t.Errorf("idle UsageTotalCost want 0, got %f", idle.UsageTotalCost)
+	}
+	if idle.PromptTokens != 0 || idle.GenerationTokens != 0 {
+		t.Errorf("idle row must carry no tokens, got prompt=%f gen=%f", idle.PromptTokens, idle.GenerationTokens)
+	}
+	if math.Abs(idle.InputCost[CostBasisAllocation]+idle.OutputCost[CostBasisAllocation]-idle.AllocationTotalCost) > 1e-9 {
+		t.Errorf("idle input+output ($%f+$%f) must sum to idle total ($%f)",
+			idle.InputCost[CostBasisAllocation], idle.OutputCost[CostBasisAllocation], idle.AllocationTotalCost)
+	}
+
+	// Full token coverage: unmetered row is empty (tolerance for float residue).
+	if math.Abs(unmetered.AllocationTotalCost) > 1e-6 || math.Abs(unmetered.PromptTokens) > 1e-6 {
+		t.Errorf("unmetered row want zero cost and tokens, got cost=%f prompt=%f", unmetered.AllocationTotalCost, unmetered.PromptTokens)
+	}
+
+	// Reconciliation: all rows sum to the model totals on both bases.
+	var sumAlloc, sumUsage float64
+	for _, r := range results {
+		sumAlloc += r.AllocationTotalCost
+		sumUsage += r.UsageTotalCost
+	}
+	if math.Abs(sumAlloc-mc.AllocationTotalCost) > 1e-6 {
+		t.Errorf("sum of alloc costs (%f) != model alloc cost (%f)", sumAlloc, mc.AllocationTotalCost)
+	}
+	if math.Abs(sumUsage-mc.UsageTotalCost) > 1e-6 {
+		t.Errorf("sum of usage costs (%f) != model usage cost (%f)", sumUsage, mc.UsageTotalCost)
+	}
+}
+
+// TestBuildDimensionCosts_IdleRowOwnedByConfiguredWorkload verifies that a
+// configured idle owner (e.g. a keep-alive workload) is named on the idle row.
+func TestBuildDimensionCosts_IdleRowOwnedByConfiguredWorkload(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	cfg.AttributionIdleWorkloadID = "keepalive"
+	c := &Collector{config: cfg}
+
+	mc := makeTestModelCost("llama-3-70b", "llm-prod", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+	winStart := time.Date(2026, 12, 1, 17, 0, 0, 0, time.UTC)
+	mc.Window.Start = winStart
+	mc.Window.End = winStart.Add(time.Hour)
+	mc.InputProcessingTime = 1800 // f = 0.5
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, &source.InferenceDimensionResult{})
+	var idle *InferenceCost
+	for _, r := range results {
+		if r.Properties.TenantID == idleTenantSentinel {
+			idle = r
+		}
+	}
+	if idle == nil {
+		t.Fatal("expected an idle row")
+	}
+	if idle.Properties.WorkloadID != "keepalive" {
+		t.Errorf("idle row WorkloadID want 'keepalive', got %q", idle.Properties.WorkloadID)
+	}
+	if math.Abs(idle.AllocationTotalCost-15.0) > 1e-6 {
+		t.Errorf("idle AllocationTotalCost want 15.0, got %f", idle.AllocationTotalCost)
+	}
+}
+
+// TestBuildDimensionCosts_FullyIdleWindow_CostGoesToIdleRow verifies a window
+// with no traffic and no processing time: all allocation cost is idle, none
+// of it reaches the __unmetered__ (traffic) row.
+func TestBuildDimensionCosts_FullyIdleWindow_CostGoesToIdleRow(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	c := &Collector{config: cfg}
+
+	// Engine held capacity for the whole window with zero tokens.
+	mc := makeTestModelCost("llama-3-70b", "llm-prod", 0, 0, 10.0, 0.0, 10.0, 20.0, 5.0, 10.0)
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, &source.InferenceDimensionResult{})
+	var idle, unmetered *InferenceCost
+	for _, r := range results {
+		switch r.Properties.TenantID {
+		case idleTenantSentinel:
+			idle = r
+		case "__unmetered__":
+			unmetered = r
+		}
+	}
+	if idle == nil {
+		t.Fatal("expected an idle row for a fully idle window")
+	}
+	if math.Abs(idle.AllocationTotalCost-10.0) > 1e-6 {
+		t.Errorf("idle AllocationTotalCost want 10.0, got %f", idle.AllocationTotalCost)
+	}
+	if unmetered != nil && unmetered.AllocationTotalCost != 0 {
+		t.Errorf("unmetered row must carry no cost in a fully idle window, got %f", unmetered.AllocationTotalCost)
+	}
+}
+
+// TestBuildDimensionCosts_UnmeteredTrafficGetsTokenDrivenCost verifies the
+// split between unmetered traffic and idle: tokens the engine counted but
+// metering never saw are charged at the same token-driven rate as attributed
+// traffic (they consumed real compute), and do not leak into the idle row.
+func TestBuildDimensionCosts_UnmeteredTrafficGetsTokenDrivenCost(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	c := &Collector{config: cfg}
+
+	// Engine saw 1M prompt + 1M gen; metering attributed only 600k + 400k.
+	mc := makeTestModelCost("llama-3-70b", "llm-prod", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			{
+				Producer:     "default",
+				TenantID:     "tenant-a",
+				WorkloadID:   "w1",
+				ServingModel: "llama-3-70b",
+				Namespace:    "llm-prod",
+			}: {
+				PromptTokens:     600000,
+				CompletionTokens: 400000,
+			},
+		},
+	}
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, dimTokens)
+	var tenantA, unmetered, idle *InferenceCost
+	for _, r := range results {
+		switch r.Properties.TenantID {
+		case "tenant-a":
+			tenantA = r
+		case "__unmetered__":
+			unmetered = r
+		case idleTenantSentinel:
+			idle = r
+		}
+	}
+	if tenantA == nil || unmetered == nil {
+		t.Fatalf("missing expected entries: a=%v unmetered=%v", tenantA, unmetered)
+	}
+
+	// No timing data and tokens present -> f=1, no idle row.
+	if idle != nil {
+		t.Errorf("expected no idle row when timing data is absent and tokens exist, got cost=%f", idle.AllocationTotalCost)
+	}
+
+	// Tenant A: 600k*$10 + 400k*$20 = $14.
+	if math.Abs(tenantA.AllocationTotalCost-14.0) > 1e-6 {
+		t.Errorf("tenantA AllocationTotalCost want 14.0, got %f", tenantA.AllocationTotalCost)
+	}
+	// Unmetered traffic carries the token gap at the same rates: 400k*$10 + 600k*$20 = $16.
+	if math.Abs(unmetered.AllocationTotalCost-16.0) > 1e-6 {
+		t.Errorf("unmetered AllocationTotalCost want 16.0, got %f", unmetered.AllocationTotalCost)
+	}
+	if math.Abs(unmetered.PromptTokens-400000) > 1e-9 || math.Abs(unmetered.GenerationTokens-600000) > 1e-9 {
+		t.Errorf("unmetered tokens want 400k/600k, got prompt=%f gen=%f", unmetered.PromptTokens, unmetered.GenerationTokens)
+	}
+
+	// Reconciliation.
+	var sumAlloc float64
+	for _, r := range results {
+		sumAlloc += r.AllocationTotalCost
+	}
+	if math.Abs(sumAlloc-mc.AllocationTotalCost) > 1e-6 {
+		t.Errorf("sum of alloc costs (%f) != model alloc cost (%f)", sumAlloc, mc.AllocationTotalCost)
+	}
+}
+
+// TestBuildDimensionCosts_ReservedIdentitiesNormalized verifies that
+// producer-supplied identities matching the synthetic rows' reserved values
+// ("__unmetered__", "__idle__") are normalized to "__unidentified__" instead
+// of passing through. Unnormalized, such a row shares its exact label set
+// with the synthetic remainder row, and the exporter's per-label gauge would
+// overwrite one of the two costs.
+func TestBuildDimensionCosts_ReservedIdentitiesNormalized(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	// Workload label unset (workloadLabelConfigured=false): the producer row
+	// would otherwise still be distinguishable from the remainder by workload.
+	c := &Collector{config: cfg}
+
+	mc := makeTestModelCost("llama-3-70b", "llm-prod", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			// Producer-supplied reserved tenant values.
+			{Producer: "default", TenantID: "__unmetered__", ServingModel: "llama-3-70b", Namespace: "llm-prod"}: {
+				PromptTokens:     600000,
+				CompletionTokens: 400000,
+			},
+			{Producer: "default", TenantID: "__idle__", ServingModel: "llama-3-70b", Namespace: "llm-prod"}: {
+				PromptTokens:     200000,
+				CompletionTokens: 100000,
+			},
+		},
+	}
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, dimTokens)
+
+	var unidentified, unmetered int
+	var unidentifiedCost, unmeteredCost float64
+	for _, r := range results {
+		switch r.Properties.TenantID {
+		case "__unidentified__":
+			unidentified++
+			unidentifiedCost = r.AllocationTotalCost
+			if r.PromptTokens != 800000 || r.GenerationTokens != 500000 {
+				t.Errorf("__unidentified__ row tokens want 800k/500k (both reserved keys merged), got %f/%f", r.PromptTokens, r.GenerationTokens)
+			}
+		case "__unmetered__":
+			unmetered++
+			unmeteredCost = r.AllocationTotalCost
+		case idleTenantSentinel:
+			// No timing data and tokens present: no idle row expected.
+			t.Errorf("unexpected __idle__ row: %+v", r)
+		}
+	}
+
+	if unidentified != 1 {
+		t.Errorf("expected exactly 1 __unidentified__ row (reserved identities merged), got %d", unidentified)
+	}
+	if unmetered != 1 {
+		t.Errorf("expected exactly 1 __unmetered__ row (the synthetic remainder), got %d", unmetered)
+	}
+
+	// Attributed traffic keeps its cost: 800k*$10 + 500k*$20 = $18.
+	if math.Abs(unidentifiedCost-18.0) > 1e-6 {
+		t.Errorf("__unidentified__ row cost want 18.0, got %f", unidentifiedCost)
+	}
+	// The remainder carries the token gap: 200k*$10 + 500k*$20 = $12.
+	if math.Abs(unmeteredCost-12.0) > 1e-6 {
+		t.Errorf("__unmetered__ remainder cost want 12.0, got %f", unmeteredCost)
+	}
+
+	// Reconciliation: distinct labels, costs sum to the model total.
+	var sum float64
+	for _, r := range results {
+		sum += r.AllocationTotalCost
+	}
+	if math.Abs(sum-mc.AllocationTotalCost) > 1e-6 {
+		t.Errorf("sum of rows (%f) != model cost (%f)", sum, mc.AllocationTotalCost)
+	}
+}
+
+// TestBuildDimensionCosts_OverlappingProducersDetectedThroughNamespaceLessKeys
+// verifies the double-counting warning fires when a producer with a broad
+// namespace scope attributes onto a deployment via a namespace-less key,
+// alongside a producer scoped to that deployment. The overlap used to be
+// undetectable: namespace-less keys were never registered against the
+// deployment they resolved into, so both producers could attribute to the
+// same engine without a warning.
+func TestBuildDimensionCosts_OverlappingProducersDetectedThroughNamespaceLessKeys(t *testing.T) {
+	tempDir := t.TempDir()
+	configPath := filepath.Join(tempDir, "overlap.yaml")
+	configYAML := "producers:\n" +
+		"  - name: scoped\n" +
+		"    inputTokensSeries: scoped_in\n" +
+		"    outputTokensSeries: scoped_out\n" +
+		"    scope:\n" +
+		"      namespaces:\n" +
+		"        - ns-a\n" +
+		"  - name: broad\n" +
+		"    inputTokensSeries: broad_in\n" +
+		"    outputTokensSeries: broad_out\n"
+	if err := os.WriteFile(configPath, []byte(configYAML), 0o644); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	cfg.AttributionConfigPath = configPath
+	c := &Collector{config: cfg}
+
+	// The model exists only in ns-a, so the broad producer's namespace-less
+	// key resolves onto the same deployment the scoped producer attributes to.
+	mc := makeTestModelCost("llama-3-70b", "ns-a", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			// Scoped producer, labeled with its namespace.
+			{Producer: "scoped", TenantID: "tenant-a", ServingModel: "llama-3-70b", Namespace: "ns-a"}: {
+				PromptTokens:     400000,
+				CompletionTokens: 400000,
+			},
+			// Broad producer, namespace-less: resolves onto the only deployment.
+			{Producer: "broad", TenantID: "tenant-b", ServingModel: "llama-3-70b"}: {
+				PromptTokens:     200000,
+				CompletionTokens: 200000,
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	captured := zerolog.New(&buf)
+	log.SetLogger(&captured)
+	defer func() {
+		restore := zerolog.New(os.Stderr)
+		log.SetLogger(&restore)
+	}()
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, dimTokens)
+	if len(results) == 0 {
+		t.Fatal("expected results")
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "overlapping producers") {
+		t.Errorf("expected overlapping-producers warning for the ns-a deployment, got log: %s", out)
+	}
+	if !strings.Contains(out, "scoped") || !strings.Contains(out, "broad") {
+		t.Errorf("warning should name both producers, got log: %s", out)
+	}
+}
+
+// TestBuildDimensionCosts_OverlappingProducersCanonicalModelNames verifies
+// the overlap index keys deployments by the matched model's canonical name:
+// two producers emitting different spellings of the same deployment
+// ("org/model" vs "model") must still trigger the double-counting warning.
+func TestBuildDimensionCosts_OverlappingProducersCanonicalModelNames(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	c := &Collector{config: cfg}
+
+	mc := makeTestModelCost("llama-3-70b", "ns-a", 1000000, 1000000, 30.0, 15.0, 10.0, 20.0, 5.0, 10.0)
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			// Fully-qualified spelling of the same deployment.
+			{Producer: "long", TenantID: "tenant-a", ServingModel: "org/llama-3-70b", Namespace: "ns-a"}: {
+				PromptTokens:     400000,
+				CompletionTokens: 400000,
+			},
+			// Short spelling.
+			{Producer: "short", TenantID: "tenant-b", ServingModel: "llama-3-70b", Namespace: "ns-a"}: {
+				PromptTokens:     200000,
+				CompletionTokens: 200000,
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	captured := zerolog.New(&buf)
+	log.SetLogger(&captured)
+	defer func() {
+		restore := zerolog.New(os.Stderr)
+		log.SetLogger(&restore)
+	}()
+
+	results, _ := c.BuildDimensionCosts([]*InferenceCost{mc}, dimTokens)
+	if len(results) == 0 {
+		t.Fatal("expected results")
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "overlapping producers") {
+		t.Errorf("expected overlapping-producers warning across model-name spellings, got log: %s", out)
+	}
+	if !strings.Contains(out, "long") || !strings.Contains(out, "short") {
+		t.Errorf("warning should name both producers, got log: %s", out)
 	}
 }
