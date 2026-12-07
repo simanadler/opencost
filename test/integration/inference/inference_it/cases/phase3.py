@@ -183,15 +183,17 @@ def a04(lab: Lab):
     problems = []
     detail = {}
 
-    # (a) user_id aggregate or filter without admin: a validation error naming the restriction
+    # (a) user_id aggregate or filter without admin: 403 naming the admin-auth restriction
+    # (the pre-merge behaviour was 400 naming INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED;
+    # unauthorized user_id access is an authentication failure, not a validation error)
     for label, kw in (("aggregate", {"aggregate": MTWU, "admin": False}),
-                      ("filter", {"aggregate": MTW, "filter": 'user_id:"alice"', "admin": False})):
+                      ("filter", {"aggregate": MT, "filter": 'user_id:"alice"', "admin": False})):
         try:
             oc.total(win.w(), **kw)
-            problems.append(f"user_id {label} without admin returned 200, expected 400")
+            problems.append(f"user_id {label} without admin returned 200, expected 403")
         except ApiError as e:
             detail[f"no_admin_{label}"] = f"HTTP {e.status}: {e.message[:120]}"
-            if e.status != 400 or "INFERENCE_ATTRIBUTION_USER_AGGREGATION_ENABLED" not in str(e):
+            if e.status != 403 or "admin" not in str(e).lower():
                 problems.append(f"user_id {label} without admin: HTTP {e.status}, message does "
                                 f"not name the restriction: {e.message[:120]}")
 

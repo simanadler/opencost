@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 UNMETERED = "__unmetered__"
 UNIDENTIFIED = "__unidentified__"
+IDLE = "__idle__"           # the idle row's sentinel tenant (no idle-owner workload configured)
 BASES = ("allocation", "usage")
 
 

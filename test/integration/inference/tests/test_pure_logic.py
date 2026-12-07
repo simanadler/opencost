@@ -125,7 +125,7 @@ class RegistryTests(unittest.TestCase):
         from inference_it.registry import CASES, ordered
         expected = {"P-02", "P-03", "P-04", "P-08", "P-09", "G-01", "G-02", "G-03", "G-04", "G-05",
                     "G-06", "G-07", "G-08", "G-09", "G-10", "G-11", "G-12", "G-13", "G-14", "G-15",
-                    "G-16", "G-16b", "G-17"} | {f"O-{n:02d}" for n in range(1, 22)} \
+                    "G-16", "G-16b", "G-17"} | {f"O-{n:02d}" for n in range(1, 23)} \
             | {f"A-{n:02d}" for n in range(1, 9)}
         self.assertEqual(set(CASES), expected)
         order = [c.id for c in ordered(list(CASES.values()))]

@@ -99,12 +99,13 @@ updated.
 | O-13 | SaaS series dropped by scope, not unmatched | V4/V5 halves BLOCKED (config) |
 | O-14 | SGLang decode exclusion | BLOCKED: the lab has no disaggregated SGLang |
 | O-15 | model-name join, no unmatched keys | the qualified-name variant needs a config change; noted |
-| O-16 | idle on the allocation basis; zero-token window fully in `__unmetered__` | waits ~2 min quiet |
+| O-16 | idle in the zero-token `__idle__` row on the allocation basis; zero-token window fully in `__idle__` | waits ~2 min quiet |
 | O-17 | cached tokens priced at the full input rate [B] | |
 | O-18 | estimated token share 0 | |
 | O-19 | 3 tenants x 2 workloads x (3 users + none), every cell and aggregation exact | ~10 min; stores its totals for O-20/O-21 |
 | O-20 | V3 (user label off): user_id empty, nothing else moves | patches the attribution ConfigMap, restarts OpenCost, restores in `finally` |
 | O-21 | V7 (workload label off): tenant-only attribution | same mechanism as O-20 |
+| O-22 | extending a window over a warm idle tail does not change the tenant's cost; idle visible in `__idle__`, both bases reconcile | ~11 min: small burst, then quiet with the engine up (PR #4231 rate-blending fix) |
 
 Aggregation lists always name `model_name` (and `namespace` where a case filters by it): OpenCost
 clears properties that are not part of the aggregation key, so the plan's `aggregate=tenant_id`

@@ -26,7 +26,7 @@ from loadgen import build_prompt
 
 from ..lab import Lab, Outcome
 from ..metrics import parse
-from ..opencost import (BASES, UNIDENTIFIED, UNMETERED, ApiError, Entry, close, expected_cost,
+from ..opencost import (BASES, IDLE, UNIDENTIFIED, UNMETERED, ApiError, Entry, close, expected_cost,
                         total_cost, window)
 from ..registry import case
 from .. import results as R
@@ -827,7 +827,8 @@ def o15(lab: Lab):
 # ============================================================================================= O-16
 @case("O-16", "Idle policy and zero-token window", phase=2)
 def o16(lab: Lab):
-    # (a) with traffic: the allocation basis carries idle, the usage basis does not
+    # (a) with traffic: idle is carried by the __idle__ row on the allocation basis only,
+    # never proportionally on tenants (the pre-fix policy, removed with the rate-blending fix)
     win = run_win(lab, lambda: lab.traffic(MODEL, "rag", n=2, prompt_tokens=120, out_tokens=8,
                                            user="alice"))
     b = _no_traffic("O-16a", "Idle carried on the allocation basis", win)
@@ -839,55 +840,84 @@ def o16(lab: Lab):
         usage = one(dim_rows(win, "usage", MT), tenant="acme-corp/engineering")
         m_alloc = one(model_rows(win, "allocation"), namespace=lab.cfg.engine_ns_a)
         m_usage = one(model_rows(win, "usage"), namespace=lab.cfg.engine_ns_a)
+        # the MT aggregate clears namespace, so the dim rows merge the idle of every
+        # namespace serving MODEL; compare against the sum of ALL its model rows
+        m_alloc_total = total_cost(model_rows(win, "allocation"))
+        m_usage_total = total_cost(model_rows(win, "usage"))
+        idle_alloc = one(dim_rows(win, "allocation", MT), tenant=IDLE)
+        idle_usage = one(dim_rows(win, "usage", MT), tenant=IDLE)
         ev = {**win.evidence(), "tenant_alloc": alloc is not None and alloc.cost,
               "tenant_usage": usage is not None and usage.cost,
               "model_alloc": m_alloc is not None and m_alloc.cost,
-              "model_usage": m_usage is not None and m_usage.cost}
+              "model_usage": m_usage is not None and m_usage.cost,
+              "model_alloc_total": m_alloc_total, "model_usage_total": m_usage_total,
+              "idle_alloc": None if idle_alloc is None else
+              (idle_alloc.prompt, idle_alloc.generation, idle_alloc.cost),
+              "idle_usage": None if idle_usage is None else idle_usage.cost}
+        problems = []
         if None in (alloc, usage, m_alloc, m_usage):
+            problems.append("missing rows")
+        else:
+            if m_alloc.cost <= m_usage.cost:
+                problems.append(f"model alloc ${m_alloc.cost:.4f} vs usage ${m_usage.cost:.4f}: "
+                                "idle is not allocation-only at the model level")
+            if not close(total_cost(dim_rows(win, "allocation", MT)), m_alloc_total):
+                problems.append("allocation rows plus __idle__ do not equal the model total")
+            if not close(total_cost(dim_rows(win, "usage", MT)), m_usage_total):
+                problems.append("usage rows do not equal the model total")
+        if idle_alloc is None or idle_alloc.cost <= 0:
+            problems.append(f"no __idle__ row with cost on the allocation basis "
+                            f"({idle_alloc and idle_alloc.cost}); the window's non-processing "
+                            "share was not split out (missing vllm prefill/decode timing?)")
+        elif idle_alloc.prompt or idle_alloc.generation:
+            problems.append(f"__idle__ row carries tokens ({idle_alloc.prompt}, "
+                            f"{idle_alloc.generation})")
+        if idle_usage is not None and idle_usage.cost > 1e-9:
+            problems.append(f"__idle__ row carries usage cost ${idle_usage.cost:.6f}")
+        if problems:
             results.append(R.failed("O-16a", "Idle carried on the allocation basis",
-                                    "missing rows", **ev))
-        elif m_alloc.cost <= m_usage.cost or alloc.cost < usage.cost - 1e-9:
-            results.append(R.failed(
-                "O-16a", "Idle carried on the allocation basis",
-                f"model alloc ${m_alloc.cost:.4f} vs usage ${m_usage.cost:.4f}; tenant alloc "
-                f"${alloc.cost:.4f} vs usage ${usage.cost:.4f}: idle is not allocation-only", **ev))
+                                    "; ".join(problems), **ev))
         else:
             results.append(R.passed(
                 "O-16a", "Idle carried on the allocation basis",
-                f"model alloc ${m_alloc.cost:.4f} > usage ${m_usage.cost:.4f}; the tenant's "
-                "allocation row carries idle in proportion to tokens, the usage row does not",
-                **ev))
+                f"model alloc ${m_alloc.cost:.4f} > usage ${m_usage.cost:.4f}; the window's idle "
+                f"share ${idle_alloc.cost:.4f} sits in the zero-token __idle__ row, not on the "
+                "tenant, and rows reconcile on both bases", **ev))
 
-    # (b) a window with no engine tokens: the whole model cost sits in __unmetered__
+    # (b) a window with no engine tokens: the whole model cost sits in __idle__
     quiet = lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s + 15
     time.sleep(quiet)
     t1 = lab.mark()
     win0 = Win(lab, t1 - 60, t1, [])
     mrows = model_rows(win0, "allocation")
     trows = dim_rows(win0, "allocation", MNT)
-    non_metered = [e for e in trows if e.tenant != UNMETERED]
+    tenants = [e for e in trows if e.tenant not in (UNMETERED, IDLE)]
     ev = {"window": win0.w(), "quiet_seconds": quiet,
           "model_rows": [(e.model, e.namespace, e.cost, e.prompt) for e in mrows],
           "dimension_rows": [(e.tenant, e.namespace, e.cost, e.prompt) for e in trows]}
     problems = []
     if not mrows:
         problems.append("no model rows in a zero-token window")
-    if non_metered:
+    if tenants:
         problems.append(f"tenant rows in an idle window: "
-                        f"{[(e.tenant, e.prompt) for e in non_metered]}")
+                        f"{[(e.tenant, e.prompt) for e in tenants]}")
     for m in [e for e in mrows if e.model == MODEL]:
-        unm = [e for e in trows if e.namespace == m.namespace]
-        if not unm:
-            problems.append(f"{m.namespace}: no __unmetered__ row for cost ${m.cost:.4f}")
-        elif not close(total_cost(unm), m.cost):
-            problems.append(f"{m.namespace}: __unmetered__ ${total_cost(unm):.4f} != model "
+        rows_ns = [e for e in trows if e.namespace == m.namespace]
+        idle_ns = [e for e in rows_ns if e.tenant == IDLE]
+        if not rows_ns:
+            problems.append(f"{m.namespace}: no dimension rows for cost ${m.cost:.4f}")
+        elif not close(total_cost(rows_ns), m.cost):
+            problems.append(f"{m.namespace}: rows ${total_cost(rows_ns):.4f} != model "
                             f"${m.cost:.4f}")
+        elif not idle_ns or not close(total_cost(idle_ns), m.cost):
+            problems.append(f"{m.namespace}: __idle__ ${total_cost(idle_ns):.4f} does not carry "
+                            f"the model cost ${m.cost:.4f}")
     if problems:
         results.append(R.failed("O-16b", "Zero-token window", "; ".join(problems), **ev))
     else:
         results.append(R.passed("O-16b", "Zero-token window",
-                                "the whole model cost sits in __unmetered__ (recorded as idle, "
-                                "not bypass)", **ev))
+                                "the whole model cost sits in the zero-token __idle__ row "
+                                "(recorded as idle, not bypass and not on any tenant)", **ev))
     return results
 
 
@@ -1112,3 +1142,142 @@ def o20(lab: Lab):
 def o21(lab: Lab):
     return _dimension_off_case(lab, "O-21", "Workload label off (V7)", "workloadLabel",
                                "workload", False)
+
+
+# ============================================================================================= O-22
+@case("O-22", "Extending a window over an idle tail does not change the tenant's cost", phase=2)
+def o22(lab: Lab):
+    """The rate-blending bug (PR #4231 comment): the whole window was computed in one step, so
+    engine cost incurred without traffic (keep-alive holding the GPU warm) was spread across
+    token senders by token share. One tenant's burst, then the engine held warm with no
+    traffic: querying the burst's window alone vs the same window extended over the idle tail
+    must charge the tenant the same allocation cost, the tail's cost must be visible in
+    __idle__, and the rows must still reconcile with the model total on both bases.
+
+    The sub-step fix (INFERENCE_COST_MAX_STEP, 5m in the lab) is what bounds the blending, and
+    the driver decomposition (busy fraction from vllm prefill/decode seconds) is what keeps the
+    tenant's cost proportional to processing time rather than to window length, so the burst is
+    kept small enough that its processing time stays far below the window (no clamping to 1)."""
+    win = run_win(lab, lambda: lab.traffic(MODEL, "rag", n=2, prompt_tokens=120, out_tokens=8,
+                                           user="alice"))
+    b = _no_traffic("O-22", "Idle not smeared onto tenants", win)
+    if b:
+        return b
+    # extend the SAME window (same t0, so the same sub-step grid) over an idle tail of at
+    # least two full 5-minute sub-steps; the engine stays warm, nothing is sent
+    target = win.t0 + 660
+    time.sleep(max(0.0, target - lab.mark()))
+    t2 = lab.mark()
+    wlong = Win(lab, win.t0, t2, win.outs, {"note": "idle tail; scrapes already waited at t1"})
+    widle = Win(lab, win.t1, t2, [], {})
+
+    problems = []
+    detail = {"extended_window": wlong.w(), "idle_window": widle.w()}
+    mtot = {}
+    for basis in BASES:
+        rows_short = dim_rows(win, basis, MT)
+        rows_long = dim_rows(wlong, basis, MT)
+        tenant_short = one(rows_short, tenant="acme-corp/engineering")
+        tenant_long = one(rows_long, tenant="acme-corp/engineering")
+        idle = one(rows_long, tenant=IDLE)
+        mshort, mlong = total_cost(model_rows(win, basis)), total_cost(model_rows(wlong, basis))
+        mtot[basis] = (mshort, mlong)
+        detail[basis] = {
+            "tenant_short": None if tenant_short is None else
+            (tenant_short.prompt, tenant_short.generation, tenant_short.cost),
+            "tenant_long": None if tenant_long is None else
+            (tenant_long.prompt, tenant_long.generation, tenant_long.cost),
+            "idle_row": None if idle is None else (idle.prompt, idle.generation, idle.cost),
+            "rows_long": [(e.tenant, e.prompt, e.generation, e.cost) for e in rows_long],
+            "model_total_short": mshort, "model_total_long": mlong,
+            "model_growth": (mlong / mshort) if mshort else None,
+        }
+        if tenant_short is None or tenant_long is None:
+            problems.append(f"{basis}: tenant row missing (traffic window "
+                            f"{tenant_short is not None}, extended {tenant_long is not None})")
+            continue
+        # tokens: exact against the oracle, and unchanged by extending the window
+        if not (close(tenant_short.prompt, win.e_in, abs_=1) and
+                close(tenant_short.generation, win.e_out, abs_=1)):
+            problems.append(f"{basis}: traffic-window tokens ({_fmt(tenant_short.prompt)}, "
+                            f"{_fmt(tenant_short.generation)}) != engine oracle")
+        if not (close(tenant_long.prompt, tenant_short.prompt, abs_=1) and
+                close(tenant_long.generation, tenant_short.generation, abs_=1)):
+            problems.append(f"{basis}: extending the window changed the tenant's tokens "
+                            f"({tenant_long.prompt}, {tenant_long.generation}) != "
+                            f"({tenant_short.prompt}, {tenant_short.generation})")
+        # reconciliation: all rows, __unmetered__ and __idle__ included, equal the model total
+        if not close(total_cost(rows_long), mlong):
+            problems.append(f"{basis}: rows ${total_cost(rows_long):.6f} != model total "
+                            f"${mlong:.6f} in the extended window")
+        if basis == "allocation":
+            # THE bug: the tenant must pay for the time it sent tokens, not for the tail.
+            # Pre-fix, token-share blending charged the tenant the whole window's cost
+            # (~model_growth times more). 5% covers window-edge cost noise (A-07 precedent).
+            if not close(tenant_long.cost, tenant_short.cost, rel=0.05, abs_=1e-4):
+                problems.append(f"allocation: the tenant's cost grew with the window: "
+                                f"${tenant_short.cost:.6f} (traffic window) vs "
+                                f"${tenant_long.cost:.6f} (extended over the idle tail): idle "
+                                "was smeared onto the tenant (if the engines expose no vllm "
+                                "prefill/decode timing, the busy fraction degrades and this "
+                                "cannot hold — check the lab metrics first)")
+            if idle is None or idle.cost <= 0:
+                problems.append("allocation: no __idle__ row with cost in the extended window")
+            elif idle.prompt or idle.generation:
+                problems.append(f"allocation: the __idle__ row carries tokens "
+                                f"({idle.prompt}, {idle.generation})")
+        else:
+            # the usage basis is activity-based by design: its per-token rate is
+            # utilization-weighted over the window, so the traffic-only window and
+            # the extended window's first grid sub-window legitimately carry
+            # different rates. Small changes are window-shape effects, not
+            # smearing; only a multi-fold growth (the pre-fix rate blending
+            # charged tenants the whole window's cost, ~model_growth times more)
+            # would indicate that idle was smeared onto the tenant again.
+            if tenant_long.cost > tenant_short.cost * 3.0 + 1e-9:
+                problems.append(f"usage: the tenant's cost grew {tenant_long.cost / tenant_short.cost:.1f}x "
+                                f"with the window (${tenant_short.cost:.6f} -> ${tenant_long.cost:.6f}): "
+                                "idle was smeared onto the tenant")
+            if idle is not None and idle.cost > 1e-9:
+                problems.append(f"usage: the __idle__ row carries usage cost ${idle.cost:.6f}")
+
+    # the idle tail queried alone: nothing on the tenant, everything on the synthetic rows
+    irows = dim_rows(widle, "allocation", MT)
+    iidle = one(irows, tenant=IDLE)
+    itenant = one(irows, tenant="acme-corp/engineering")
+    mtotal_idle = total_cost(model_rows(widle, "allocation"))
+    detail["idle_only"] = {"model_total": mtotal_idle,
+                           "rows": [(e.tenant, e.prompt, e.generation, e.cost) for e in irows]}
+    if mtotal_idle <= 0:
+        problems.append("the idle tail carries no model cost (engine scaled down?)")
+    if itenant is not None and (itenant.prompt or itenant.generation or itenant.cost > 1e-9):
+        problems.append(f"the idle tail charged the tenant: {_fmt(itenant.prompt)} tokens, "
+                        f"${itenant.cost:.6f}")
+    if iidle is None or iidle.cost <= 1e-9:
+        problems.append("no __idle__ row with cost in the idle-only window")
+    if irows and not close(total_cost(irows), mtotal_idle, rel=0.02):
+        problems.append(f"idle-window rows ${total_cost(irows):.6f} != model ${mtotal_idle:.6f}")
+    # composability: traffic window + idle tail equal the extended window, per model
+    # total. Exact on the allocation basis (grid-aligned sub-windows are additive); the
+    # usage basis is utilization-weighted, so its parts legitimately differ from the
+    # whole and are recorded for inspection rather than asserted.
+    for basis in BASES:
+        want = mtot[basis][0] + (mtotal_idle if basis == "allocation"
+                                 else total_cost(model_rows(widle, "usage")))
+        detail.setdefault("model_additivity", {})[basis] = {"parts": want,
+                                                            "extended": mtot[basis][1]}
+        if basis == "allocation" and not close(mtot[basis][1], want, rel=0.05, abs_=1e-4):
+            problems.append(f"{basis}: model total of the extended window ${mtot[basis][1]:.6f} "
+                            f"!= traffic window + idle tail ${want:.6f}")
+    ev = {**win.evidence(), **detail}
+    if problems:
+        return R.failed("O-22", "Idle not smeared onto tenants",
+                        f"{len(problems)} problem(s): " + "; ".join(problems[:6]), **ev)
+    growth = detail["allocation"]["model_growth"]
+    growth_txt = f"{growth:.1f}x" if growth else "n/a"
+    return R.passed("O-22", "Idle not smeared onto tenants",
+                    f"tenant allocation cost ${detail['allocation']['tenant_short'][2]:.6f} is "
+                    f"unchanged by extending the window over the idle tail (model total grew "
+                    f"{growth_txt}, idle ${detail['allocation']['idle_row'][2]:.4f} visible in "
+                    f"{IDLE}); the idle tail alone charges the tenant nothing and both bases "
+                    "reconcile", **ev)
