@@ -1056,6 +1056,7 @@ def o19(lab: Lab):
                         "per_tw": _matrix_expectations(cells)[0]}
     per_tw, per_t, per_u = _matrix_expectations(cells)
     problems = []
+    foreign: dict = {}
     for basis in BASES:
         urows = dim_rows(win, basis, MTWU)
         by_cell = {(e.tenant, e.workload, e.user): e for e in urows}
@@ -1086,11 +1087,26 @@ def o19(lab: Lab):
                             f"${mtotal:.6f}")
         if any(e.tenant == UNIDENTIFIED for e in dim_rows(win, basis, MT)):
             problems.append(f"{basis}: __unidentified__ rows in an all-real-identity window")
-        # (4) row count: no cell overwritten (a "/"-joined key would merge cells)
-        non_zero = [e for e in dim_rows(win, basis, MTWU) if e.prompt > 0 or e.generation > 0]
+        # (4) row count: no cell overwritten (a "/"-joined key would merge cells).
+        # Only real-identity rows are counted: the synthetic rows can carry
+        # foreign traffic on a shared lab (a direct-to-engine request by
+        # another user bypasses metering and lands in __unmetered__ with real
+        # tokens), while the harness's own traffic never lands in them.
+        non_zero = [e for e in dim_rows(win, basis, MTWU)
+                    if (e.prompt > 0 or e.generation > 0)
+                    and e.tenant not in (UNMETERED, IDLE)]
+        synthetic = [e for e in dim_rows(win, basis, MTWU)
+                     if (e.prompt > 0 or e.generation > 0)
+                     and e.tenant in (UNMETERED, IDLE)]
+        if synthetic:
+            foreign.setdefault("synthetic_rows_with_tokens", []).append(
+                (basis, [(e.tenant, e.prompt, e.generation) for e in synthetic]))
         if len(non_zero) != len(cells):
-            problems.append(f"{basis}: {len(non_zero)} non-zero rows for {len(cells)} cells")
+            problems.append(f"{basis}: {len(non_zero)} non-zero identity rows for "
+                            f"{len(cells)} cells")
     ev = win.evidence()
+    if foreign:
+        ev["foreign_traffic"] = foreign
     if problems:
         return R.failed("O-19", "Three-dimension matrix",
                         f"{len(problems)} problem(s): " + "; ".join(problems[:6]), **ev)
