@@ -592,8 +592,12 @@ def o08(lab: Lab):
                       "rows_cost": total_cost(rows_ns)}
         if not (close(tenant_tok[0], out.e_in, abs_=1) and close(tenant_tok[1], out.e_out, abs_=1)):
             problems.append(f"{ns}: attributed {tenant_tok} != engine ({out.e_in}, {out.e_out})")
-        if rows_ns and not all(e.approximate for e in rows_ns):
-            problems.append(f"{ns}: rows not marked approximate")
+        # the proportional split marks every row it produces approximate; the
+        # synthetic __idle__ and __unmetered__ rows are per-namespace by
+        # construction and are not split, so they carry no flag
+        split_rows = [e for e in rows_ns if e.tenant not in (UNMETERED, IDLE)]
+        if split_rows and not all(e.approximate for e in split_rows):
+            problems.append(f"{ns}: split rows not marked approximate")
         if mrow is not None and not close(total_cost(rows_ns), mrow.cost):
             problems.append(f"{ns}: tenant rows + remainder {total_cost(rows_ns):.6f} != model "
                             f"cost {mrow.cost:.6f}")
