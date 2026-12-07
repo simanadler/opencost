@@ -271,17 +271,42 @@ def o02(lab: Lab):
             problems.append(f"{basis}: missing rows (model {mrow is not None}, "
                             f"tenant {trow is not None})")
             continue
-        want = expected_cost(trow.prompt, trow.generation, mrow.in_rate, mrow.out_rate)
-        detail[basis] = {"row_cost": trow.cost, "expected_from_model_rates": want,
+        full = expected_cost(trow.prompt, trow.generation, mrow.in_rate, mrow.out_rate)
+        detail[basis] = {"row_cost": trow.cost, "expected_from_model_rates": full,
                          "row_rates": (trow.in_rate, trow.out_rate),
                          "model_rates": (mrow.in_rate, mrow.out_rate),
                          "tokens": (trow.prompt, trow.generation)}
-        if not close(trow.cost, want):
-            problems.append(f"{basis}: cost {trow.cost:.6f} != expected {want:.6f}")
-        if not (close(trow.in_rate, mrow.in_rate, rel=1e-6, abs_=1e-9) and
-                close(trow.out_rate, mrow.out_rate, rel=1e-6, abs_=1e-9)):
-            problems.append(f"{basis}: row rates ({trow.in_rate}, {trow.out_rate}) differ from "
-                            f"model rates ({mrow.in_rate}, {mrow.out_rate})")
+        if basis == "usage":
+            # the usage basis is utilization-scaled upstream and carries the model's
+            # own rates: the row must price exactly at them
+            if not close(trow.cost, full):
+                problems.append(f"usage: cost {trow.cost:.6f} != tokens x model rates {full:.6f}")
+            if not (close(trow.in_rate, mrow.in_rate, rel=1e-6, abs_=1e-9) and
+                    close(trow.out_rate, mrow.out_rate, rel=1e-6, abs_=1e-9)):
+                problems.append(f"usage: row rates ({trow.in_rate}, {trow.out_rate}) differ from "
+                                f"model rates ({mrow.in_rate}, {mrow.out_rate})")
+        else:
+            # the allocation basis is bill-reconciling: the driver decomposition prices
+            # tenant rows at model rate x busy fraction f (the window's idle share goes
+            # to __idle__), so the row's own rates, not the model's, price its tokens
+            own = expected_cost(trow.prompt, trow.generation, trow.in_rate, trow.out_rate)
+            detail[basis]["expected_from_row_rates"] = own
+            if not close(trow.cost, own):
+                problems.append(f"allocation: cost {trow.cost:.6f} != tokens x row rates {own:.6f} "
+                                "(the row is not self-consistent)")
+            if trow.cost > full + 1e-9:
+                problems.append(f"allocation: row cost {trow.cost:.6f} exceeds tokens x model "
+                                f"rates {full:.6f} (attributable share above the whole)")
+            if mrow.in_rate > 0 and mrow.out_rate > 0:
+                f_in = trow.in_rate / mrow.in_rate
+                f_out = trow.out_rate / mrow.out_rate
+                detail[basis]["busy_fraction"] = (f_in, f_out)
+                if not close(f_in, f_out, rel=1e-6, abs_=1e-9):
+                    problems.append(f"allocation: input and output rates carry different busy "
+                                    f"fractions ({f_in:.4f} vs {f_out:.4f})")
+                if max(f_in, f_out) > 1 + 1e-9:
+                    problems.append(f"allocation: row rates exceed model rates (busy fraction "
+                                    f"{max(f_in, f_out):.4f} > 1)")
         if (trow.prompt, trow.generation) != (win.e_in, win.e_out):
             problems.append(f"{basis}: tokens ({_fmt(trow.prompt)}, {_fmt(trow.generation)}) != "
                             f"engine ({_fmt(win.e_in)}, {_fmt(win.e_out)})")
@@ -289,8 +314,9 @@ def o02(lab: Lab):
     if problems:
         return R.failed("O-02", "Join arithmetic", "; ".join(problems), **ev)
     return R.passed("O-02", "Join arithmetic",
-                    "both bases: cost equals tokens x model-level rates, tokens equal the engine "
-                    "oracle exactly", **ev)
+                    "usage: cost equals tokens x model rates; allocation: cost equals tokens x "
+                    "the row's own busy-fraction-scaled rates, one shared fraction per "
+                    "direction; tokens equal the engine oracle exactly", **ev)
 
 
 # ============================================================================================= O-03
