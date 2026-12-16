@@ -834,7 +834,7 @@ func TestCollector_CombineMetrics_DerivesCachedTokens(t *testing.T) {
 
 	c := &Collector{config: cfg}
 	now := time.Now()
-	results := c.combineMetrics(allocCosts, promptTokens, genTokens, inputTime, outputTime, cachedTokens, cacheConfigs, now.Add(-1*time.Hour), now)
+	results := c.combineMetrics(allocCosts, promptTokens, genTokens, inputTime, outputTime, map[string]float64{}, cachedTokens, cacheConfigs, now.Add(-1*time.Hour), now)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
@@ -865,7 +865,7 @@ func TestCollector_CombineMetrics_NoCacheHits_FallsBackToPromptTokens(t *testing
 	c := &Collector{config: cfg}
 	now := time.Now()
 	results := c.combineMetrics(allocCosts, promptTokens, genTokens,
-		map[string]float64{}, map[string]float64{}, cacheHits, cacheConfigs, now.Add(-1*time.Hour), now)
+		map[string]float64{}, map[string]float64{}, map[string]float64{}, cacheHits, cacheConfigs, now.Add(-1*time.Hour), now)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
@@ -1203,7 +1203,7 @@ func TestCollector_CombineMetrics_IncludesTimingOnlyKeysInUnion(t *testing.T) {
 	cacheConfigs := map[string]*cacheConfig{}
 
 	now := time.Now()
-	results := c.combineMetrics(allocCosts, promptTokens, genTokens, inputTime, outputTime, cacheHits, cacheConfigs, now.Add(-1*time.Hour), now)
+	results := c.combineMetrics(allocCosts, promptTokens, genTokens, inputTime, outputTime, map[string]float64{}, cacheHits, cacheConfigs, now.Add(-1*time.Hour), now)
 
 	if len(results) != 1 {
 		t.Fatalf("expected 1 result, got %d", len(results))
@@ -1435,6 +1435,34 @@ func TestBuildDimensionCosts_UnmatchedKeys_CountedAndLogged(t *testing.T) {
 
 	if unmatched["default"] != 1 {
 		t.Errorf("expected 1 unmatched key for producer 'default', got %f", unmatched["default"])
+	}
+}
+
+func TestBuildDimensionCosts_EmptyModelCosts_CountsUnmatchedKeys(t *testing.T) {
+	cfg := baseConfig()
+	cfg.AttributionEnabled = true
+	c := &Collector{config: cfg}
+
+	dimTokens := &source.InferenceDimensionResult{
+		Values: map[source.InferenceDimensionKey]*source.InferenceDimensionTokens{
+			{
+				Producer:     "gateway-a",
+				TenantID:     "tenant-a",
+				ServingModel: "llama-3-70b",
+				Namespace:    "llm-prod",
+			}: {
+				PromptTokens:     1000,
+				CompletionTokens: 500,
+			},
+		},
+	}
+
+	results, unmatched := c.BuildDimensionCosts([]*InferenceCost{}, dimTokens)
+	if len(results) != 0 {
+		t.Fatalf("expected 0 dimension cost results when modelCosts is empty, got %d", len(results))
+	}
+	if unmatched["gateway-a"] != 1 {
+		t.Errorf("expected 1 unmatched key for producer 'gateway-a' when modelCosts is empty, got %f", unmatched["gateway-a"])
 	}
 }
 
@@ -1908,6 +1936,28 @@ func TestBusyFraction(t *testing.T) {
 				TotalTokens:          1000,
 			},
 			want: 1,
+		},
+		{
+			name: "engine occupancy gauge present: uses active time duty cycle directly",
+			mc: &InferenceCost{
+				ActiveTime:           900,
+				ActiveTimeKnown:      true,
+				InputProcessingTime:  3600, // concurrent requests sum to 1h
+				OutputProcessingTime: 3600, // but engine was only active 15m (900s)
+				TotalTokens:          1000,
+			},
+			want: 0.25, // 900 / 3600 = 0.25
+		},
+		{
+			name: "scrape aliasing safeguard: active time 0 due to sub-scrape bursts falls back to latency counters",
+			mc: &InferenceCost{
+				ActiveTime:           0,
+				ActiveTimeKnown:      true,
+				InputProcessingTime:  900,
+				OutputProcessingTime: 900,
+				TotalTokens:          1000,
+			},
+			want: 0.5, // falls back to (900+900)/3600 = 0.5
 		},
 		{
 			name: "timing absent but tokens present: heuristic f=1",

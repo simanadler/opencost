@@ -239,6 +239,32 @@ func TestQueryInferenceProcessingTime_DeltaPerSeries(t *testing.T) {
 	}
 }
 
+func TestQueryInferenceActiveTime_MetricSelection(t *testing.T) {
+	start := time.Now().Add(-time.Hour)
+	end := time.Now()
+
+	querier, client := newRecordingQuerier()
+
+	if _, err := querier.QueryInferenceActiveTime(start, end).Await(); err != nil {
+		t.Fatalf("active time query returned error: %v", err)
+	}
+
+	queries := client.recorded()
+	if len(queries) != 1 {
+		t.Fatalf("expected 1 instant query for active time, got %d: %v", len(queries), queries)
+	}
+
+	if !strings.Contains(queries[0], "vllm:num_requests_running") {
+		t.Errorf("active time query does not read vllm:num_requests_running: %s", queries[0])
+	}
+	if !strings.Contains(queries[0], "> bool 0") {
+		t.Errorf("active time query does not use boolean comparison '> bool 0': %s", queries[0])
+	}
+	if !strings.Contains(queries[0], "avg_over_time") {
+		t.Errorf("active time query does not use avg_over_time: %s", queries[0])
+	}
+}
+
 func TestQueryInferenceDimensionTokens_Disabled(t *testing.T) {
 	t.Setenv("INFERENCE_ATTRIBUTION_ENABLED", "false")
 	querier, client := newRecordingQuerier()
@@ -1000,5 +1026,35 @@ func TestQueryCounterDelta_SpanFromPinnedEndpoints(t *testing.T) {
 	}
 	if got != 30 {
 		t.Errorf("endpoint-derived span must count the final pinned second (baseline 100, sample 130), got %v", got)
+	}
+}
+
+// A counter that was active long before the window (e.g. keepalive identity with
+// large cumulative count 700000) but has no sample in the start lookback must NOT
+// be treated as starting from 0. It must anchor to its first in-window sample.
+func TestQueryDimensionSeriesDeltas_MissingBaselineExistingCounter(t *testing.T) {
+	start := time.Now().Add(-5 * time.Minute).Truncate(time.Second)
+	end := start.Add(5 * time.Minute)
+
+	client := &chunkedPromClient{
+		baseline: `[]`, // No baseline sample in lookback before window start
+		chunks: map[int64]string{
+			end.Unix(): `[{"metric":{"model_name":"gemma","namespace":"llm-prod","pod":"a:4000"},"values":[[1,"700000"],[2,"700020"],[3,"700050"]]}]`,
+		},
+	}
+	cfg := &OpenCostPrometheusConfig{ClusterLabel: "cluster_id"}
+	querier := newPrometheusMetricsQuerier(cfg, client, NewContextFactory(client, cfg))
+
+	res, err := querier.QueryInferencePromptTokens(start, end).Await()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var got float64
+	for _, r := range res {
+		got += r.Values["gemma:llm-prod"]
+	}
+	// Total increase should be (700050 - 700000) = 50, NOT 700050 (which would be counting from 0).
+	if got != 50 {
+		t.Errorf("missing baseline existing counter want 50 (in-window increase), got %v", got)
 	}
 }

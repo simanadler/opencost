@@ -1,6 +1,8 @@
 package inferencecost
 
 import (
+	"math"
+
 	"github.com/opencost/opencost/core/pkg/log"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -243,7 +245,7 @@ func (e *Exporter) Export(metrics []*InferenceCost, dimMetrics ...[]*InferenceCo
 					sumEstComp += dm.EstimatedCompletionTokens
 					tot := dm.PromptTokens + dm.GenerationTokens
 					allAttributed += tot
-					if dm.Properties.TenantID != "__unidentified__" && dm.Properties.WorkloadID != "__unidentified__" {
+					if isRealIdentity(dm.Properties.TenantID) && isRealWorkloadIdentity(dm.Properties.WorkloadID) {
 						realTokens += tot
 					}
 				}
@@ -261,6 +263,20 @@ func (e *Exporter) Export(metrics []*InferenceCost, dimMetrics ...[]*InferenceCo
 			e.estimatedTokenShare.WithLabelValues(m.Properties.ModelName, m.Properties.Namespace).Set((sumEstPrompt + sumEstComp) / allAttributed)
 		}
 	}
+}
+
+// isRealIdentity reports whether id is a genuine identity (non-empty and not
+// a missing-identity or synthetic sentinel).
+func isRealIdentity(id string) bool {
+	return id != "" && id != "__unidentified__" && id != "__unmetered__" && id != idleTenantSentinel
+}
+
+// isRealWorkloadIdentity reports whether id is a genuine workload identity or
+// disabled (empty). When workload grouping is disabled, WorkloadID is empty and
+// is considered identified; when configured but missing, it is normalized to
+// "__unidentified__".
+func isRealWorkloadIdentity(id string) bool {
+	return id != "__unidentified__" && id != "__unmetered__" && id != idleTenantSentinel
 }
 
 func totalCostForBasis(m *InferenceCost, basis CostBasis) float64 {
@@ -300,20 +316,46 @@ func collapseUsers(rows []*InferenceCost) []*InferenceCost {
 			workload:  r.Properties.WorkloadID,
 		}
 		if existing, ok := merged[k]; ok {
-			mergeDimensionRow(existing, r)
+			mergeInferenceCost(existing, r)
 			continue
 		}
-		clone := *r
+		clone := cloneInferenceCost(r)
 		clone.Properties.UserID = ""
-		merged[k] = &clone
-		out = append(out, &clone)
+		merged[k] = clone
+		out = append(out, clone)
 	}
 	return out
 }
 
-// mergeDimensionRow sums src's additive fields into dst. Derived per-million
-// rates are recomputed from the summed totals so they stay consistent.
-func mergeDimensionRow(dst, src *InferenceCost) {
+func copyCostMap(src map[CostBasis]float64) map[CostBasis]float64 {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[CostBasis]float64, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+// cloneInferenceCost returns a deep copy of src, copying all cost maps so that
+// subsequent modifications do not corrupt the original record.
+func cloneInferenceCost(src *InferenceCost) *InferenceCost {
+	if src == nil {
+		return nil
+	}
+	clone := *src
+	clone.InputCost = copyCostMap(src.InputCost)
+	clone.OutputCost = copyCostMap(src.OutputCost)
+	clone.CostPerMillionTokens = copyCostMap(src.CostPerMillionTokens)
+	clone.InputCostPerMillionTokens = copyCostMap(src.InputCostPerMillionTokens)
+	clone.OutputCostPerMillionTokens = copyCostMap(src.OutputCostPerMillionTokens)
+	return &clone
+}
+
+// mergeInferenceCost sums src's additive fields into dst and recomputes derived
+// per-million rates and cache savings fraction from the summed totals.
+func mergeInferenceCost(dst, src *InferenceCost) {
 	dst.AllocationTotalCost += src.AllocationTotalCost
 	dst.UsageTotalCost += src.UsageTotalCost
 	dst.PromptTokens += src.PromptTokens
@@ -339,7 +381,52 @@ func mergeDimensionRow(dst, src *InferenceCost) {
 		}
 		dst.CostPerMillionTokens[CostBasisAllocation] = dst.AllocationTotalCost / dst.TotalTokens * 1_000_000
 		dst.CostPerMillionTokens[CostBasisUsage] = dst.UsageTotalCost / dst.TotalTokens * 1_000_000
+	} else if dst.CostPerMillionTokens != nil {
+		dst.CostPerMillionTokens[CostBasisAllocation] = 0
+		dst.CostPerMillionTokens[CostBasisUsage] = 0
 	}
 
+	if dst.PromptTokens > 0 {
+		if dst.InputCostPerMillionTokens == nil {
+			dst.InputCostPerMillionTokens = make(map[CostBasis]float64)
+		}
+		dst.InputCostPerMillionTokens[CostBasisAllocation] = dst.InputCost[CostBasisAllocation] / dst.PromptTokens * 1_000_000
+		dst.InputCostPerMillionTokens[CostBasisUsage] = dst.InputCost[CostBasisUsage] / dst.PromptTokens * 1_000_000
+	} else if dst.InputCostPerMillionTokens != nil {
+		dst.InputCostPerMillionTokens[CostBasisAllocation] = 0
+		dst.InputCostPerMillionTokens[CostBasisUsage] = 0
+	}
+
+	if dst.GenerationTokens > 0 {
+		if dst.OutputCostPerMillionTokens == nil {
+			dst.OutputCostPerMillionTokens = make(map[CostBasis]float64)
+		}
+		dst.OutputCostPerMillionTokens[CostBasisAllocation] = dst.OutputCost[CostBasisAllocation] / dst.GenerationTokens * 1_000_000
+		dst.OutputCostPerMillionTokens[CostBasisUsage] = dst.OutputCost[CostBasisUsage] / dst.GenerationTokens * 1_000_000
+	} else if dst.OutputCostPerMillionTokens != nil {
+		dst.OutputCostPerMillionTokens[CostBasisAllocation] = 0
+		dst.OutputCostPerMillionTokens[CostBasisUsage] = 0
+	}
+
+	dst.CachedTokens += src.CachedTokens
+	dst.EffectiveInputTokens += src.EffectiveInputTokens
+	if dst.PromptTokens > 0 {
+		dst.CacheSavingsFraction = math.Min(1.0, math.Max(0.0, dst.CachedTokens/dst.PromptTokens))
+	} else {
+		dst.CacheSavingsFraction = 0
+	}
+
+	dst.ActiveTime += src.ActiveTime
+	dst.ActiveTimeKnown = dst.ActiveTimeKnown || src.ActiveTimeKnown
+	dst.InputProcessingTime += src.InputProcessingTime
+	dst.OutputProcessingTime += src.OutputProcessingTime
+	dst.PrefixCachingEnabled = dst.PrefixCachingEnabled || src.PrefixCachingEnabled
+	dst.CacheConfigKnown = dst.CacheConfigKnown || src.CacheConfigKnown
+
 	dst.Approximate = dst.Approximate || src.Approximate
+}
+
+// mergeDimensionRow is an alias for mergeInferenceCost.
+func mergeDimensionRow(dst, src *InferenceCost) {
+	mergeInferenceCost(dst, src)
 }

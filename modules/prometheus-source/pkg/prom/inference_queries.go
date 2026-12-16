@@ -98,6 +98,26 @@ func (pds *PrometheusMetricsQuerier) QueryInferenceOutputProcessingTime(start, e
 	return source.NewFuture(decodeInferenceProcessingTimeResult, resultsChan)
 }
 
+// QueryInferenceActiveTime implements MetricsQuerier.QueryInferenceActiveTime
+func (pds *PrometheusMetricsQuerier) QueryInferenceActiveTime(start, end time.Time) *source.Future[source.InferenceProcessingTimeResult] {
+	ctx := pds.promContexts.NewNamedContext(ClusterContextName)
+
+	resultsChan := make(source.QueryResultsChan, 1)
+
+	go func() {
+		values, err := queryActiveTime(ctx, start, end)
+		if err != nil {
+			resultsChan <- &source.QueryResults{Error: err}
+			return
+		}
+
+		results := mapToQueryResults(values)
+		resultsChan <- &source.QueryResults{Results: results}
+	}()
+
+	return source.NewFuture(decodeInferenceProcessingTimeResult, resultsChan)
+}
+
 // QueryInferenceCachedTokens implements MetricsQuerier.QueryInferenceCachedTokens
 func (pds *PrometheusMetricsQuerier) QueryInferenceCachedTokens(start, end time.Time) *source.Future[source.InferenceTokensResult] {
 	ctx := pds.promContexts.NewNamedContext(ClusterContextName)
@@ -410,7 +430,21 @@ func queryDimensionSeriesDeltas(ctx *Context, metric string, start, end time.Tim
 			id := seriesIdentity(r.Metric)
 			st, ok := states[id]
 			if !ok {
-				st = &seriesState{result: r, prev: startValues[id]}
+				baseline, hasBaseline := startValues[id]
+				if !hasBaseline {
+					if len(r.Values) > 1 {
+						// When no baseline sample was observed before startUnix (e.g.
+						// a sparse series that was idle throughout the lookback), do not
+						// treat an existing counter as starting from zero (which would count
+						// its entire lifetime cumulative value as new tokens). Instead,
+						// anchor to its first in-window sample so only observed in-window
+						// increments are counted.
+						baseline = r.Values[0].Value
+					} else {
+						baseline = 0
+					}
+				}
+				st = &seriesState{result: r, prev: baseline}
 				states[id] = st
 			}
 			st.total += counterIncrease(st.prev, r.Values)
@@ -638,6 +672,60 @@ func queryCounterDelta(ctx *Context, metric string, start, end time.Time) (map[s
 			namespace = "unknown"
 		}
 		out[modelNamespaceKey(modelName, namespace)] += deltas[i]
+	}
+	return out, nil
+}
+
+// queryActiveTime queries engine active time in seconds from running request gauges.
+// It computes avg_over_time((vllm:num_requests_running > 0)[window]) * windowSeconds,
+// yielding the actual wall-clock seconds the engine was active (duty cycle).
+func queryActiveTime(ctx *Context, start, end time.Time) (map[string]float64, error) {
+	effectiveEnd := end
+	if now := time.Now(); end.After(now) {
+		effectiveEnd = now
+	}
+	startUnix := start.Unix()
+	endUnix := effectiveEnd.Unix()
+	windowSeconds := endUnix - startUnix
+	if windowSeconds < 1 {
+		return map[string]float64{}, nil
+	}
+
+	query := fmt.Sprintf(`
+		avg by (model_name, namespace) (
+			avg_over_time((%s > bool 0)[%ds:] @ %d)
+		) * %d
+	`, clusterScopedMetric(ctx, "vllm:num_requests_running"), windowSeconds, endUnix, windowSeconds)
+
+	raw, _, err := ctx.query(query, effectiveEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	results := NewQueryResults(query, raw, source.ClusterKeyWithDefaults(ctx.config.ClusterLabel))
+	if results.Error != nil {
+		return nil, results.Error
+	}
+
+	out := make(map[string]float64)
+	for _, result := range results.Results {
+		if len(result.Values) == 0 {
+			continue
+		}
+		val := result.Values[0].Value
+		if val <= 0 {
+			continue
+		}
+		modelName, err := result.GetString("model_name")
+		if err != nil || modelName == "" {
+			continue
+		}
+		namespace, err := result.GetString("namespace")
+		if err != nil || namespace == "" {
+			namespace = "unknown"
+		}
+		key := modelNamespaceKey(modelName, namespace)
+		out[key] += val
 	}
 	return out, nil
 }
