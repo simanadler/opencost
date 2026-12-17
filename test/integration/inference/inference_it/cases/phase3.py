@@ -404,7 +404,9 @@ def a07(lab: Lab):
             parity_problems = [f"{HOURLY_COST} never reflected the burst (attempt {attempt + 1})"]
             continue
         t = lab.mark()
-        parity_win = Win(lab, t - 60, t, [burst])
+        # t0 starts before the burst so the window always contains it regardless of scrape/poll delays.
+        # The tenant cost does not depend on window length (O-22), so the comparison stays valid.
+        parity_win = Win(lab, t0, t, [burst])
         row = one(dim_rows(parity_win, "allocation", MT), tenant="acme-corp/engineering")
         if row is None:
             parity_problems = ["the API window missed the burst (no tenant row)"]

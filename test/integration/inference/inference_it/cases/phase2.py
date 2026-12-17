@@ -1,4 +1,4 @@
-"""Phase 2: OpenCost attribution correctness (plan Section 8, O-01 to O-21).
+"""Phase 2: OpenCost attribution correctness (plan Section 8, O-01 to O-23).
 
 Every case sends traffic with known identity and token counts, closes an explicit window
 only after two Prometheus scrapes followed the last request (plan Sections 5.1 and 5.3),
@@ -136,10 +136,14 @@ def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: fl
     non-empty.
 
     The gauges are reset on every collection cycle (INFERENCE_COLLECTION_INTERVAL, 60s in the
-    lab) and only set when that cycle saw engine tokens, so a gauge read after the traffic
-    has stopped is usually absent. The helper keeps a little traffic flowing (outside any
-    case window) while polling. `traffic` defaults to gateway-only requests; O-04 passes a
-    generator that also bypasses the gateway, O-05 one that uses only a sentinel key.
+    lab). The dimension gauges also carry __idle__/__unmetered__ rows in every cycle, even
+    with no traffic, so the first non-empty scrape may predate the traffic and show only
+    those rows. A scrape is accepted only after one full collection cycle plus one scrape
+    interval of traffic: any cycle starting that late lies entirely after the traffic began,
+    so its rows (tenant/workload/user splits included) reflect it. The helper keeps a little
+    traffic flowing (outside any case window) while polling. `traffic` defaults to
+    gateway-only requests; O-04 passes a generator that also bypasses the gateway, O-05 one
+    that uses only a sentinel key.
     Returns every sample of `name` whose labels contain `match` (all samples when match is
     None), or [] when none appeared.
     """
@@ -160,14 +164,18 @@ def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: fl
 
     t = threading.Thread(target=send, daemon=True)
     t.start()
-    deadline = time.monotonic() + seconds
+    # earliest acceptable scrape: one collection cycle + one scrape interval after the
+    # traffic started, so the accepted cycle cannot predate it
+    min_wait = lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s + 5
+    accept_from = time.monotonic() + min_wait
+    deadline = time.monotonic() + max(seconds, min_wait + 30)
     try:
         while time.monotonic() < deadline:
             try:
                 text = lab.opencost().metrics_text()
                 found = [s for s in parse(text, {name})
                          if match is None or all(s.label(k) == v for k, v in match.items())]
-                if found:
+                if found and time.monotonic() >= accept_from:
                     return found
             except (OSError, ApiError):
                 pass
@@ -1201,9 +1209,10 @@ def o22(lab: Lab):
     __idle__, and the rows must still reconcile with the model total on both bases.
 
     The sub-step fix (INFERENCE_COST_MAX_STEP, 5m in the lab) is what bounds the blending, and
-    the driver decomposition (busy fraction from vllm prefill/decode seconds) is what keeps the
-    tenant's cost proportional to processing time rather than to window length, so the burst is
-    kept small enough that its processing time stays far below the window (no clamping to 1)."""
+    the driver decomposition (busy fraction = engine duty cycle from vllm:num_requests_running,
+    falling back to prefill/decode seconds) is what keeps the tenant's cost proportional to
+    processing time rather than to window length, so the burst is kept small enough that its
+    processing time stays far below the window (no clamping to 1)."""
     win = run_win(lab, lambda: lab.traffic(MODEL, "rag", n=2, prompt_tokens=120, out_tokens=8,
                                            user="alice"))
     b = _no_traffic("O-22", "Idle not smeared onto tenants", win)
@@ -1264,9 +1273,10 @@ def o22(lab: Lab):
                 problems.append(f"allocation: the tenant's cost grew with the window: "
                                 f"${tenant_short.cost:.6f} (traffic window) vs "
                                 f"${tenant_long.cost:.6f} (extended over the idle tail): idle "
-                                "was smeared onto the tenant (if the engines expose no vllm "
-                                "prefill/decode timing, the busy fraction degrades and this "
-                                "cannot hold — check the lab metrics first)")
+                                "was smeared onto the tenant (if the engines expose neither "
+                                "vllm:num_requests_running nor vllm prefill/decode timing, the "
+                                "busy fraction degrades and this cannot hold — check the lab "
+                                "metrics first)")
             if idle is None or idle.cost <= 0:
                 problems.append("allocation: no __idle__ row with cost in the extended window")
             elif idle.prompt or idle.generation:
@@ -1327,3 +1337,92 @@ def o22(lab: Lab):
                     f"{growth_txt}, idle ${detail['allocation']['idle_row'][2]:.4f} visible in "
                     f"{IDLE}); the idle tail alone charges the tenant nothing and both bases "
                     "reconcile", **ev)
+
+
+# ============================================================================================= O-23
+@case("O-23", "Concurrent requests: busy fraction is a duty cycle (<= 1) and window-invariant",
+      phase=2)
+def o23(lab: Lab):
+    """PR #4231 duty-cycle fix: the busy fraction used to be the sum of per-request processing
+    times, which exceeds wall-clock time when requests overlap and then clamped non-linearly, so
+    the tenant's cost diverged across window shapes. It now comes from the engine's
+    running-request gauge. A concurrent burst must give a busy fraction in (0, 1], the same
+    fraction on the input and output rates, and the same tenant allocation cost when the same
+    window is extended over an idle tail."""
+    key = lab.key("rag")
+    latencies: list[float] = []
+    burst_s: list[float] = []
+    lock = threading.Lock()
+
+    def action():
+        gw = lab.gw()
+        prompt = build_prompt(150)
+        results = []
+
+        def send():
+            r = gw.chat(key, gw.chat_body(MODEL, prompt, 48, "alice", False))
+            with lock:
+                results.append(r)
+                latencies.append(r.latency_s)
+
+        threads = [threading.Thread(target=send) for _ in range(8)]
+        began = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        burst_s.append(time.monotonic() - began)
+        return results
+
+    t0 = lab.mark()
+    out = lab.observe(MODEL, action)
+    elapsed = burst_s[0] if burst_s else 0.0
+    scrape = lab.wait_scrapes(lab.mark(), 2)
+    win = Win(lab, t0, lab.mark(), [out], scrape)
+    b = _no_traffic("O-23", "Concurrent busy fraction", win)
+    if b:
+        return b
+    overlap = sum(latencies) / elapsed if elapsed else 0.0
+    if overlap <= 1.5:
+        return R.blocked("O-23", "Concurrent busy fraction",
+                         f"the burst did not overlap in the engine (summed latency / elapsed = "
+                         f"{overlap:.2f}); the duty-cycle path is not exercised",
+                         **win.evidence(overlap=overlap))
+
+    target = win.t0 + 660
+    time.sleep(max(0.0, target - lab.mark()))
+    wlong = Win(lab, win.t0, lab.mark(), win.outs, {"note": "idle tail; scrapes already waited"})
+
+    problems = []
+    detail = {"overlap": overlap, "extended_window": wlong.w()}
+    mrow = one(model_rows(win, "allocation"), namespace=lab.cfg.engine_ns_a)
+    short = one(dim_rows(win, "allocation", MT), tenant="acme-corp/engineering")
+    long_ = one(dim_rows(wlong, "allocation", MT), tenant="acme-corp/engineering")
+    if mrow is None or short is None or long_ is None:
+        problems.append(f"missing rows (model {mrow is not None}, short {short is not None}, "
+                        f"extended {long_ is not None})")
+    else:
+        f_in = short.in_rate / mrow.in_rate if mrow.in_rate else None
+        f_out = short.out_rate / mrow.out_rate if mrow.out_rate else None
+        detail.update(busy_fraction=(f_in, f_out), tenant_short=short.cost, tenant_long=long_.cost)
+        if f_in is None or f_out is None:
+            problems.append("model rates are zero; the busy fraction cannot be read")
+        else:
+            if max(f_in, f_out) > 1 + 1e-9:
+                problems.append(f"busy fraction {max(f_in, f_out):.4f} > 1 under concurrency")
+            if min(f_in, f_out) <= 0:
+                problems.append("busy fraction is 0 although the engine processed requests")
+            if not close(f_in, f_out, rel=1e-6, abs_=1e-9):
+                problems.append(f"input and output busy fractions differ ({f_in:.4f} vs {f_out:.4f})")
+        if not close(short.prompt, win.e_in, abs_=1):
+            problems.append("tenant tokens differ from the engine oracle")
+        if not close(long_.cost, short.cost, rel=0.05, abs_=1e-4):
+            problems.append(f"tenant cost changed with the window: ${short.cost:.6f} -> "
+                            f"${long_.cost:.6f}")
+    ev = {**win.evidence(), **detail}
+    if problems:
+        return R.failed("O-23", "Concurrent busy fraction", "; ".join(problems), **ev)
+    return R.passed("O-23", "Concurrent busy fraction",
+                    f"8 overlapping requests (overlap x{overlap:.1f}): busy fraction "
+                    f"{detail['busy_fraction'][0]:.4f} within (0, 1], equal on both directions, "
+                    "tenant cost unchanged by extending the window", **ev)

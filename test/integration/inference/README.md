@@ -106,6 +106,7 @@ updated.
 | O-20 | V3 (user label off): user_id empty, nothing else moves | patches the attribution ConfigMap, restarts OpenCost, restores in `finally` |
 | O-21 | V7 (workload label off): tenant-only attribution | same mechanism as O-20 |
 | O-22 | extending a window over a warm idle tail does not change the tenant's cost; idle visible in `__idle__`, both bases reconcile | ~11 min: small burst, then quiet with the engine up (PR #4231 rate-blending fix) |
+| O-23 | 8 overlapping requests: busy fraction (engine duty cycle) in (0, 1], equal on input and output, tenant cost unchanged when the window is extended over an idle tail | ~11 min; BLOCKED when the burst did not overlap in the engine (PR #4231 duty-cycle fix) |
 
 Aggregation lists always name `model_name` (and `namespace` where a case filters by it): OpenCost
 clears properties that are not part of the aggregation key, so the plan's `aggregate=tenant_id`
