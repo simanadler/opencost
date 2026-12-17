@@ -5,6 +5,7 @@ at run time and kept in memory only (never written to a report).
 """
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import time
@@ -69,7 +70,7 @@ class OpenCost:
         self.port, self.admin_token = port, admin_token
 
     def _get(self, path: str, params: dict, admin: bool, timeout: float = 120) -> tuple[int, bytes]:
-        headers = {}
+        headers = {"Accept-Encoding": "gzip"}
         if admin and self.admin_token:
             headers["Authorization"] = f"Bearer {self.admin_token}"
         url = path + "?" + urllib.parse.urlencode(params, safe=",:\"+")
@@ -79,7 +80,13 @@ class OpenCost:
             try:
                 conn.request("GET", url, headers=headers)
                 resp = conn.getresponse()
-                return resp.status, resp.read()
+                data = resp.read()
+                # /metrics is ~14 MB; through the loopback tunnel an uncompressed pull takes
+                # almost a minute, which starves every gauge-polling loop. Ask for gzip and
+                # decode it here (http.client does not decompress on its own).
+                if (resp.getheader("Content-Encoding") or "").lower() == "gzip":
+                    data = gzip.decompress(data)
+                return resp.status, data
             except (OSError, http.client.HTTPException) as e:
                 last = e
                 time.sleep(2)
