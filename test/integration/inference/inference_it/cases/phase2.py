@@ -975,25 +975,44 @@ def o17(lab: Lab):
     trow = one(dim_rows(win, "allocation", MT), tenant="acme-corp/engineering")
     mrow = one(model_rows(win, "allocation"), namespace=lab.cfg.engine_ns_a)
     cached = sum(o.oracle.cached for o in win.outs)
+    # The allocation basis prices tenant rows at model rate x busy fraction (the idle share
+    # goes to __idle__), like O-02: the full-input-rate claim is about the TOKEN COUNT —
+    # cached prompt tokens are priced at the same rate as fresh ones — so the row must be
+    # self-consistent at its own scaled rates, with a sane shared busy fraction.
+    own_cost = expected_cost(trow.prompt, trow.generation, trow.in_rate, trow.out_rate) \
+        if trow is not None else None
     full_cost = expected_cost(trow.prompt, trow.generation, mrow.in_rate, mrow.out_rate) \
         if trow is not None and mrow is not None else None
+    f_in = trow.in_rate / mrow.in_rate if trow is not None and mrow is not None \
+        and mrow.in_rate else None
+    f_out = trow.out_rate / mrow.out_rate if trow is not None and mrow is not None \
+        and mrow.out_rate else None
     rec = reconcile(win, "allocation")
     ev = {**win.evidence(), "cached_tokens_engine": cached,
           "row": None if trow is None else {"prompt": trow.prompt, "cost": trow.cost},
-          "full_rate_cost": full_cost, "reconciliation": rec}
+          "own_rate_cost": own_cost, "full_rate_cost": full_cost,
+          "busy_fraction": (f_in, f_out), "reconciliation": rec}
     problems = []
     if trow is None or not close(trow.prompt, win.e_in, abs_=1):
         problems.append(f"tenant prompt {trow and trow.prompt} != engine full count {win.e_in}")
-    elif not close(trow.cost, full_cost):
-        problems.append(f"cost {trow.cost:.6f} != full-input-rate cost {full_cost:.6f}")
+    elif not close(trow.cost, own_cost):
+        problems.append(f"cost {trow.cost:.6f} != tokens x the row's own (busy-fraction-"
+                        f"scaled) rates {own_cost:.6f} at the full prompt count")
+    if f_in is None or f_out is None:
+        problems.append("model rates are zero; the busy fraction cannot be read")
+    else:
+        if not close(f_in, f_out, rel=1e-6, abs_=1e-9):
+            problems.append(f"input and output busy fractions differ ({f_in:.4f} vs {f_out:.4f})")
+        if max(f_in, f_out) > 1 + 1e-9:
+            problems.append(f"row rates exceed model rates (busy fraction {max(f_in, f_out):.4f})")
     if not rec["gate2"]:
         problems.append("tenant rows plus remainder do not reconcile with the model cost")
     if problems:
         return R.failed("O-17", "Cached tokens at full input rate", "; ".join(problems), **ev)
     return R.passed("O-17", "Cached tokens at full input rate",
                     f"prompt {_fmt(trow.prompt)} (engine full count, cached {cached}) priced at "
-                    "the full input rate; reconciliation holds. A future cache-read rate is a "
-                    "deliberate change", **ev)
+                    f"the full input rate (row busy fraction {f_in:.4f}); reconciliation holds. "
+                    "A future cache-read rate is a deliberate change", **ev)
 
 
 # ============================================================================================= O-18
