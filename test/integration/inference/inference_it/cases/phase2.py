@@ -1167,8 +1167,9 @@ def _dimension_off_case(lab: Lab, cid: str, title: str, label: str, dimension: s
     aggregate = MTW if keeps_workload else MTWU
     with lab.attribution_config(variant):
         t0 = lab.mark()
-        bursts, cells, _ = _matrix_traffic(lab, cid.split("-")[0].lower(),
-                                           reuse=lab.store["o19"]["keys"])
+        # the prefix must stay O-19's "o19": with reuse the traffic goes through O-19's
+        # teams, and the expectations are keyed by the team names this prefix builds
+        bursts, cells, _ = _matrix_traffic(lab, "o19", reuse=lab.store["o19"]["keys"])
         after = lab.mark()
         scrape = lab.wait_scrapes(after, 2)
         t1 = lab.mark()
