@@ -165,10 +165,16 @@ def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: fl
     t = threading.Thread(target=send, daemon=True)
     t.start()
     # earliest acceptable scrape: one collection cycle + one scrape interval after the
-    # traffic started, so the accepted cycle cannot predate it
+    # traffic started, so the accepted cycle cannot predate it. The deadline must then
+    # span several collection cycles: a series that needs attributed rows (coverage,
+    # estimated share, tenant rows) is only exported by cycles that saw both counters,
+    # and the producer and engine targets scrape at independent offsets — a request
+    # completing near a cycle boundary is counted on different sides, so row-bearing
+    # cycles can alternate with empty ones.
     min_wait = lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s + 5
     accept_from = time.monotonic() + min_wait
-    deadline = time.monotonic() + max(seconds, min_wait + 30)
+    deadline = time.monotonic() + max(seconds, min_wait +
+                                      2*lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s)
     try:
         while time.monotonic() < deadline:
             try:
