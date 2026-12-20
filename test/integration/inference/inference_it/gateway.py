@@ -31,8 +31,11 @@ class ChatResult:
 class Gateway:
     """One LiteLLM pod (via its loopback forward) with the master key held in memory only."""
 
-    def __init__(self, port: int, master_key: str, name: str = "litellm"):
+    def __init__(self, port: int, master_key: str, name: str = "litellm", tunnel=None):
         self.port, self.master_key, self.name = port, master_key, name
+        # the Forward behind this gateway's port, when the caller has it: lets the
+        # counter reads bounce a wedged tunnel instead of failing the case
+        self.tunnel = tunnel
 
     # --- low level -------------------------------------------------------------------------
     def _request(self, method: str, path: str, body: dict | None = None, token: str | None = None,
@@ -146,16 +149,28 @@ class Gateway:
         return self.get(path, self.master_key if authenticated else None)
 
     def counters(self) -> Series:
-        for attempt in range(5):
+        # The loopback tunnels flake under the cluster's transient connection failures,
+        # and a wedged tunnel here fails the whole case. Outlast it: bounce the tunnel
+        # (the supervisor re-opens it), wait for the replacement, and back off — see the
+        # matching retry in the engine oracle.
+        last: Exception | None = None
+        for attempt in range(6):
             try:
                 status, text = self.metrics_text()
-            except (OSError, http.client.HTTPException):
-                time.sleep(2)
-                continue
-            if status == 200:
-                return to_series(parse(text, {INPUT_SERIES, OUTPUT_SERIES}))
-            time.sleep(2)
-        raise RuntimeError(f"{self.name}: /metrics/ unreadable")
+            except (OSError, http.client.HTTPException) as e:
+                last = e
+                status = None
+            else:
+                if status == 200:
+                    return to_series(parse(text, {INPUT_SERIES, OUTPUT_SERIES}))
+            if self.tunnel is not None:
+                self.tunnel.bounce()
+                if not self.tunnel.wait_open(45):
+                    # the supervisor could not re-open the tunnel yet (the cluster API
+                    # itself may be unreachable); give it extra room before the next try
+                    time.sleep(30)
+            time.sleep(min(15, 2 * (attempt + 1)))
+        raise RuntimeError(f"{self.name}: /metrics/ unreadable: {last}")
 
     def wait_counters_stable(self, stable_reads: int = 3, interval: float = 1.0,
                              timeout: float = 45) -> Series:

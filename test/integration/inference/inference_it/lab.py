@@ -127,7 +127,7 @@ class Lab:
     # --- accessors -------------------------------------------------------------------------
     def gateways(self) -> list[Gateway]:
         assert self.litellm_pods
-        return [Gateway(fw.port, self.master_key, name) for name, fw in
+        return [Gateway(fw.port, self.master_key, name, tunnel=fw) for name, fw in
                 sorted(self.litellm_pods.forwards.items())]
 
     def gw(self, index: int = 0) -> Gateway:
