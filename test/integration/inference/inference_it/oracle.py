@@ -83,7 +83,12 @@ class EngineOracle:
 
     def _read(self, fw) -> Reading:
         last: Exception | None = None
-        for attempt in range(4):
+        # The loopback tunnels to the engine pods flake under the cluster's transient
+        # connection failures, and one wedged tunnel blocks the oracle and costs a
+        # whole case run. Outlast it: bounce the tunnel, wait for the supervisor's
+        # replacement to open, and back off — a transient recovers within a bounce
+        # or two, while a real outage blocks the case either way.
+        for attempt in range(6):
             try:
                 req = urllib.request.Request(f"http://127.0.0.1:{fw.port}/metrics")
                 with urllib.request.urlopen(req, timeout=15) as resp:
@@ -91,7 +96,8 @@ class EngineOracle:
             except (OSError, ValueError) as e:
                 last = e
                 fw.bounce()
-                time.sleep(3)
+                fw.wait_open(45)
+                time.sleep(min(20, 3 * (attempt + 1)))
         raise RuntimeError(f"engine {fw.ns}/{fw.target} metrics unreadable: {last}")
 
     def snapshot(self) -> dict:
