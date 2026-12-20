@@ -14,7 +14,7 @@ from .config import (INPUT_SERIES, KEY_NAMES, LABEL_MODEL, LABEL_TENANT, LABEL_U
                      LABEL_WORKLOAD, OUTPUT_SERIES, SCRAPE_JOBS, Config)
 from .gateway import ChatResult, Gateway
 from .metrics import Row, delta_rows
-from .opencost import OpenCost
+from .opencost import OpenCost, rfc3339
 from .oracle import EngineOracle, OracleDelta, diff
 from .prom import Prom
 
@@ -229,11 +229,17 @@ class Lab:
             res = post(body)
         return res
 
-    def oc_logs(self, tail: int = 500) -> str:
-        """Recent logs of the OpenCost deployment (over-attribution and unmatched-key warnings)."""
+    def oc_logs(self, tail: int = 500, since: float | None = None) -> str:
+        """Recent logs of the OpenCost deployment (over-attribution and unmatched-key warnings).
+
+        `since` (a mark(), Prometheus's clock) bounds the log to that time, so a case's
+        "no warnings" assertion cannot sweep up transient warnings left by earlier cases:
+        OpenCost logs are sparse enough that --tail alone reaches back hours."""
         cfg = self.cfg
-        return self.cluster.run("logs", f"deployment/{cfg.opencost_deploy}", "-n", cfg.oc_ns,
-                                f"--tail={tail}", timeout=90)
+        args = ["logs", f"deployment/{cfg.opencost_deploy}", "-n", cfg.oc_ns, f"--tail={tail}"]
+        if since is not None:
+            args.append(f"--since-time={rfc3339(since)}")
+        return self.cluster.run(*args, timeout=90)
 
     def restart_opencost(self, timeout: int = 300) -> None:
         """Rollout-restart OpenCost and wait for one ready pod. Raises OcError on failure."""

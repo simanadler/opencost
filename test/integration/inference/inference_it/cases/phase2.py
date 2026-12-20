@@ -662,7 +662,7 @@ def o10(lab: Lab):
     if b:
         return b
     rec = reconcile(win, "allocation")
-    logs = lab.oc_logs()
+    logs = lab.oc_logs(since=win.t0)
     warns = [ln for ln in logs.splitlines()
              if "double-counting" in ln or "unmatched attribution" in ln]
     unm = tok(dim_rows(win, "allocation", MT), tenant=UNMETERED)
@@ -798,7 +798,7 @@ def o13(lab: Lab):
     trows, mrows = dim_rows(win, "allocation", MT), model_rows(win, "allocation")
     saas_rows = [e for e in trows + mrows if "saas" in e.model]
     unmatched = gauge(lab, "llm_dimension_unmatched_keys", {"producer": "litellm-gateway"})
-    logs = lab.oc_logs()
+    logs = lab.oc_logs(since=win.t0)
     ev = {**win.evidence(), "saas_rows": len(saas_rows), "unmatched_gauge": unmatched,
           "unmatched_log_lines": [ln for ln in logs.splitlines() if "unmatched" in ln][:3],
           "gemma_rows": [(e.tenant, e.prompt) for e in trows]}
