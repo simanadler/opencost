@@ -13,7 +13,7 @@ import threading
 import time
 
 from ..lab import Lab
-from ..opencost import BASES, UNIDENTIFIED, UNMETERED, ApiError, close, expected_cost, total_cost
+from ..opencost import BASES, IDLE, UNIDENTIFIED, UNMETERED, ApiError, close, expected_cost, total_cost
 from ..registry import case
 from .. import results as R
 from .phase2 import (MODEL, MN, MNT, MT, MTW, MTWU, Win, _fmt, _no_traffic, dim_rows, find,
@@ -545,9 +545,14 @@ def a08(lab: Lab):
         for field in ("tenant_id", "workload_id", "user_id"):
             if field not in props:
                 problems.append(f"populated {field} missing from the row properties")
-    dim_approx = [bool((d.get("properties") or {}).get("approximate")) for d in costs.values()]
-    if not all(dim_approx):
-        problems.append("not every dimension row is marked approximate (this lab always splits "
+    # approximate marks the proportional-split and pro-rata-scaled rows; the synthetic
+    # remainder rows (__unmetered__, __idle__, __unidentified__) are exact by construction
+    # and never carry it, so the check covers the identity rows only
+    dim_approx = [bool((d.get("properties") or {}).get("approximate")) for d in costs.values()
+                  if (d.get("properties") or {}).get("tenant_id") not in
+                  (UNMETERED, IDLE, UNIDENTIFIED)]
+    if not dim_approx or not all(dim_approx):
+        problems.append("not every identity row is marked approximate (this lab always splits "
                         "across two namespaces)")
     _, model_body = oc.raw("/inferenceCost/total",
                            {"window": win.w(), "costBasis": "allocation", "aggregate": MN},
