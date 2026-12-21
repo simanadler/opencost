@@ -1053,7 +1053,10 @@ def _matrix_traffic(lab: Lab, prefix: str = "o19", reuse: dict | None = None):
     for t in range(3):
         team = f"{prefix}-t{t}-{lab.cfg.run_id}"
         for w in range(2):
-            workload = f"w{t}{w}"   # key aliases must be unique across ALL keys in LiteLLM
+            # key aliases must be unique across ALL keys in LiteLLM, and a run whose
+            # cleanup failed (killed mid-case, cluster outage) leaks its keys: qualify
+            # the alias with the run id so a leaked identity can never collide
+            workload = f"w{t}{w}-{lab.cfg.run_id}"
             key = keys.get((t, w)) or lab.new_identity(team, workload)
             keys[(t, w)] = key
             for u in MATRIX_USERS:
