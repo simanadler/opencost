@@ -131,7 +131,7 @@ def dim_rows(win: Win, basis: str, aggregate: str, model: str = MODEL) -> list[E
 
 
 def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: float = 100,
-                  every: float = 5, traffic=None):
+                  every: float = 5, traffic=None, cycles: int = 1):
     """Read llm_dimension_* gauge samples while light traffic keeps the last collection cycle
     non-empty.
 
@@ -144,6 +144,11 @@ def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: fl
     traffic flowing (outside any case window) while polling. `traffic` defaults to
     gateway-only requests; O-04 passes a generator that also bypasses the gateway, O-05 one
     that uses only a sentinel key.
+    With `cycles` > 1, that many accepted scrapes are collected, spaced by one collection
+    cycle, and all their samples are returned: per-cycle attribution and utilisation vary
+    (producer and engine counters scrape at independent offsets, so consecutive cycles
+    alternate over- and under-attribution), and a comparison of single-cycle values does not
+    hold — a caller summing several cycles averages that noise out.
     Returns every sample of `name` whose labels contain `match` (all samples when match is
     None), or [] when none appeared.
     """
@@ -174,22 +179,32 @@ def gauge_samples(lab: Lab, name: str, match: dict | None = None, *, seconds: fl
     min_wait = lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s + 5
     accept_from = time.monotonic() + min_wait
     deadline = time.monotonic() + max(seconds, min_wait +
-                                      2*lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s)
+                                      2*lab.cfg.collection_interval_s + lab.cfg.scrape_interval_s +
+                                      max(0, cycles - 1) * lab.cfg.collection_interval_s)
+    collected: list = []
+    scrapes = 0
+    next_scrape_from = accept_from
     try:
         while time.monotonic() < deadline:
             try:
                 text = lab.opencost().metrics_text()
                 found = [s for s in parse(text, {name})
                          if match is None or all(s.label(k) == v for k, v in match.items())]
-                if found and time.monotonic() >= accept_from:
-                    return found
+                if found and time.monotonic() >= next_scrape_from:
+                    collected.extend(found)
+                    scrapes += 1
+                    if scrapes >= cycles:
+                        return collected
+                    # space the next accepted scrape one collection cycle out, so each
+                    # sample set comes from a different cycle
+                    next_scrape_from = time.monotonic() + lab.cfg.collection_interval_s
             except (OSError, ApiError):
                 pass
             time.sleep(every)
     finally:
         stop.set()
         t.join(timeout=30)
-    return []
+    return collected
 
 
 def gauge(lab: Lab, name: str, match: dict, *, seconds: float = 100, every: float = 5,

@@ -274,7 +274,11 @@ def a05(lab: Lab):
         gw.chat(lab.key("rag"), gw.chat_body(MODEL, prompt, 4, None, False))
 
     labels_want = {"model_name", "namespace", "cost_basis", "tenant_id", "workload_id", "user_id"}
-    samples = gauge_samples(lab, HOURLY_COST, {"model_name": MODEL}, traffic=traffic)
+    # sample several collection cycles per phase: per-cycle attribution and utilisation
+    # vary (the counters of the two producer families scrape at independent offsets), so
+    # a single cycle's totals do not compare within 5% — the sums over the same number of
+    # cycles in both phases do
+    samples = gauge_samples(lab, HOURLY_COST, {"model_name": MODEL}, traffic=traffic, cycles=4)
     if not samples:
         return R.failed("A-05", "Metric exposure", f"{HOURLY_COST} never exported under traffic")
     problems = []
@@ -303,7 +307,8 @@ def a05(lab: Lab):
                         f"label check {'failed; ' if problems else 'passed; '}cannot build the V3 "
                         f"config: {e}", label_values=sorted(users), label_sets=sorted(map(sorted, label_sets)))
     with lab.attribution_config(variant):
-        v3_samples = gauge_samples(lab, HOURLY_COST, {"model_name": MODEL}, traffic=traffic)
+        v3_samples = gauge_samples(lab, HOURLY_COST, {"model_name": MODEL}, traffic=traffic,
+                                   cycles=4)
     v3 = totals(v3_samples)
     for k, v in baseline.items():
         if k not in v3:
