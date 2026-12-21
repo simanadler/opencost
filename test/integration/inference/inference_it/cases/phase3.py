@@ -63,7 +63,11 @@ def a01(lab: Lab):
         if not want <= tenants:
             problems.append(f"{aggregate}: tenant set {sorted(tenants)} misses "
                             f"{sorted(want - tenants)}")
-        if keeps_ns and {e.namespace for e in rows} - {lab.cfg.engine_ns_a, ""}:
+        # with namespace in the key, rows carry the model's deployment namespaces:
+        # the traffic namespace, the second deployment of the same model (its __idle__
+        # row is exported there too), or empty for rows the model entry could not place
+        if keeps_ns and {e.namespace for e in rows} - {lab.cfg.engine_ns_a,
+                                                       lab.cfg.engine_ns_b, ""}:
             problems.append(f"{aggregate}: unexpected namespaces "
                             f"{sorted({e.namespace for e in rows})}")
         if not keeps_ns and any(e.namespace for e in rows):
