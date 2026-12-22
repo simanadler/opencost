@@ -99,6 +99,19 @@ type InferenceCost struct {
 	PromptTokenOverage     float64
 	GenerationTokenOverage float64
 
+	// ClampDeficitIn and ClampDeficitOut are set only on the __unmetered__
+	// remainder row, per cost basis: the input and output cost the
+	// over-attribution clamp took from the attributed rows of THIS window
+	// (zero when no clamp ran). They are the provenance for the net's cost
+	// redistribution: the merge returns exactly this amount to the
+	// attributed rows, bounded by the remainder's own cost. Without them the
+	// redistribution can only infer from token counts, which both moves cost
+	// when no clamp happened (directional skew without total excess) and
+	// moves persistent cost from tokenless sub-windows that was never
+	// clamped.
+	ClampDeficitIn  map[CostBasis]float64
+	ClampDeficitOut map[CostBasis]float64
+
 	// Processing times from vLLM Prometheus metrics (seconds in collection window).
 	InputProcessingTime  float64
 	OutputProcessingTime float64
@@ -255,9 +268,16 @@ const (
 // env package. Callers should check Enabled before starting the collector.
 // snappedMaxAttributionStep reads the configured sub-step maximum and rounds
 // it up to a whole multiple of the allocation resolution, logging a warning
-// when the configured value had to be adjusted.
+// when the configured value had to be adjusted. An unset (or non-positive)
+// value is replaced by the default BEFORE snapping: the default handling in
+// attributionSubStep substitutes 5m after the fact, which would otherwise
+// bypass the snapping and cut sub-windows across resolution buckets whenever
+// the resolution is coarser (e.g. 5m sub-steps against 10m buckets).
 func snappedMaxAttributionStep() time.Duration {
 	step := getInferenceCostMaxStep()
+	if step <= 0 {
+		step = defaultMaxAttributionStep
+	}
 	resolution := getPrometheusQueryResolution()
 	snapped := snapMaxAttributionStep(step, resolution)
 	if snapped != step {
@@ -277,8 +297,8 @@ func snappedMaxAttributionStep() time.Duration {
 // costs non-additive and undercharges even continuously running pods. A
 // sub-step finer than the resolution buys nothing — allocation costs cannot
 // be resolved finer than their buckets — so rounding up loses no precision.
-// Non-positive inputs are returned unchanged and left to the existing
-// default handling.
+// Non-positive inputs are returned unchanged (the caller substitutes the
+// default before snapping).
 func snapMaxAttributionStep(step, resolution time.Duration) time.Duration {
 	if step <= 0 || resolution <= 0 {
 		return step

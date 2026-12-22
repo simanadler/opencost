@@ -350,6 +350,8 @@ func cloneInferenceCost(src *InferenceCost) *InferenceCost {
 	clone.CostPerMillionTokens = copyCostMap(src.CostPerMillionTokens)
 	clone.InputCostPerMillionTokens = copyCostMap(src.InputCostPerMillionTokens)
 	clone.OutputCostPerMillionTokens = copyCostMap(src.OutputCostPerMillionTokens)
+	clone.ClampDeficitIn = copyCostMap(src.ClampDeficitIn)
+	clone.ClampDeficitOut = copyCostMap(src.ClampDeficitOut)
 	return &clone
 }
 
@@ -365,6 +367,27 @@ func mergeInferenceCost(dst, src *InferenceCost) {
 	dst.GenerationTokenOverage += src.GenerationTokenOverage
 	dst.EstimatedPromptTokens += src.EstimatedPromptTokens
 	dst.EstimatedCompletionTokens += src.EstimatedCompletionTokens
+
+	// the clamp deficit is additive like the cost maps: a merged row carries
+	// every sub-window's deficit (mirrors addResponse on the API side)
+	if dst.ClampDeficitIn == nil {
+		dst.ClampDeficitIn = make(map[CostBasis]float64)
+	}
+	if dst.ClampDeficitOut == nil {
+		dst.ClampDeficitOut = make(map[CostBasis]float64)
+	}
+	for _, basis := range []CostBasis{CostBasisAllocation, CostBasisUsage} {
+		dst.ClampDeficitIn[basis] += src.ClampDeficitIn[basis]
+		dst.ClampDeficitOut[basis] += src.ClampDeficitOut[basis]
+	}
+
+	// Mirror the API's addResponse: a merged row spanning sub-windows with
+	// different allocation methods is not purely any one of them — exporting
+	// the first sub-window's method would label the combined rates entirely
+	// compute_time or multiplier.
+	if dst.AllocationMethod != src.AllocationMethod {
+		dst.AllocationMethod = ""
+	}
 
 	for _, basis := range []CostBasis{CostBasisAllocation, CostBasisUsage} {
 		if dst.InputCost == nil {

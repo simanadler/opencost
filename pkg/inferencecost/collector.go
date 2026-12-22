@@ -1104,20 +1104,39 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 						continue
 					}
 				} else {
-					totalEngineTokens := 0.0
+					// Split the tokens across the candidate namespaces in proportion to
+					// where the engine served them, PER DIRECTION: the prompt split follows
+					// the engines' prompt tokens and the generation split their generation
+					// tokens. A single combined share misattributes whenever the
+					// namespaces' prompt/generation mixes differ — a 462/32 key over
+					// engines 272/16 and 190/16 split as 269/19 and 193/13 instead of the
+					// exact 272/16 and 190/16, and with opposite mixes (all-prompt in one
+					// namespace, all-generation in the other) every token lands in the
+					// wrong namespace. When a direction has no engine tokens in any
+					// candidate there is no signal for it, and that direction falls back
+					// to the combined share.
+					var totalEnginePrompt, totalEngineGen, totalEngineTokens float64
 					for _, mc := range candidates {
-						totalEngineTokens += (mc.PromptTokens + mc.GenerationTokens)
+						totalEnginePrompt += mc.PromptTokens
+						totalEngineGen += mc.GenerationTokens
+						totalEngineTokens += mc.PromptTokens + mc.GenerationTokens
 					}
 					if totalEngineTokens > 0 {
 						for _, mc := range candidates {
 							engTokens := mc.PromptTokens + mc.GenerationTokens
 							if engTokens > 0 {
-								share := engTokens / totalEngineTokens
+								sharePrompt, shareGen := engTokens/totalEngineTokens, engTokens/totalEngineTokens
+								if totalEnginePrompt > 0 {
+									sharePrompt = mc.PromptTokens / totalEnginePrompt
+								}
+								if totalEngineGen > 0 {
+									shareGen = mc.GenerationTokens / totalEngineGen
+								}
 								splitTokens := source.InferenceDimensionTokens{
-									PromptTokens:              tokens.PromptTokens * share,
-									CompletionTokens:          tokens.CompletionTokens * share,
-									EstimatedPromptTokens:     tokens.EstimatedPromptTokens * share,
-									EstimatedCompletionTokens: tokens.EstimatedCompletionTokens * share,
+									PromptTokens:              tokens.PromptTokens * sharePrompt,
+									CompletionTokens:          tokens.CompletionTokens * shareGen,
+									EstimatedPromptTokens:     tokens.EstimatedPromptTokens * sharePrompt,
+									EstimatedCompletionTokens: tokens.EstimatedCompletionTokens * shareGen,
 								}
 								splitKey := source.InferenceDimensionKey{
 									Producer:     dimKey.Producer,
@@ -1333,9 +1352,16 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		}
 
 		var remainderAlloc, remainderUsage float64
+		// clampDeficitIn/Out record, per basis, the cost the clamp below took
+		// from the attributed rows: the merge's cost redistribution returns
+		// exactly this amount (see the field docs on InferenceCost).
+		clampDeficitIn := make(map[CostBasis]float64)
+		clampDeficitOut := make(map[CostBasis]float64)
 		if sumAllocCost > attributableAlloc && sumAllocCost > 0 {
 			scaleAlloc := attributableAlloc / sumAllocCost
 			for _, row := range rows {
+				clampDeficitIn[CostBasisAllocation] += row.InputCost[CostBasisAllocation] * (1 - scaleAlloc)
+				clampDeficitOut[CostBasisAllocation] += row.OutputCost[CostBasisAllocation] * (1 - scaleAlloc)
 				row.InputCost[CostBasisAllocation] *= scaleAlloc
 				row.OutputCost[CostBasisAllocation] *= scaleAlloc
 				row.AllocationTotalCost = row.InputCost[CostBasisAllocation] + row.OutputCost[CostBasisAllocation]
@@ -1349,6 +1375,8 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 		if sumUsageCost > attributableUsage && sumUsageCost > 0 {
 			scaleUsage := attributableUsage / sumUsageCost
 			for _, row := range rows {
+				clampDeficitIn[CostBasisUsage] += row.InputCost[CostBasisUsage] * (1 - scaleUsage)
+				clampDeficitOut[CostBasisUsage] += row.OutputCost[CostBasisUsage] * (1 - scaleUsage)
 				row.InputCost[CostBasisUsage] *= scaleUsage
 				row.OutputCost[CostBasisUsage] *= scaleUsage
 				row.UsageTotalCost = row.InputCost[CostBasisUsage] + row.OutputCost[CostBasisUsage]
@@ -1428,6 +1456,8 @@ func (c *Collector) BuildDimensionCosts(modelCosts []*InferenceCost, dimTokens *
 			TotalTokens:                remTotalTokens,
 			PromptTokenOverage:         overPromptTokens,
 			GenerationTokenOverage:     overCompTokens,
+			ClampDeficitIn:             clampDeficitIn,
+			ClampDeficitOut:            clampDeficitOut,
 			InputCost:                  map[CostBasis]float64{CostBasisAllocation: remAllocIn, CostBasisUsage: remUsageIn},
 			OutputCost:                 map[CostBasis]float64{CostBasisAllocation: remAllocOut, CostBasisUsage: remUsageOut},
 			CostPerMillionTokens:       make(map[CostBasis]float64),
